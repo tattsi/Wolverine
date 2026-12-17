@@ -295,7 +295,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - << 'PYEOF'
-          import glob, os, re, shutil, subprocess
+          import glob, os, re, shutil, subprocess, textwrap
 
           audit = []
           fps_log = []
@@ -469,223 +469,223 @@ jobs:
           ])
           w_main = w_main.replace('#import <Foundation/Foundation.h>', extra_inc, 1)
 
-          env_and_helpers = f"""
-@interface CADisplayLink (WolvA19Lock60Hz)
-@end
+          env_and_helpers = textwrap.dedent(f"""
+            @interface CADisplayLink (WolvA19Lock60Hz)
+            @end
 
-@implementation CADisplayLink (WolvA19Lock60Hz)
-static float WolvTargetDisplayHz() {{
-  const char* fpsEnv = getenv("WOLV_FPS_LIMIT");
-  if (fpsEnv && *fpsEnv) {{
-    int v = atoi(fpsEnv);
-    if (v > 0 && v < 45) return 30.0f;
-  }}
-  return 60.0f;
-}}
+            @implementation CADisplayLink (WolvA19Lock60Hz)
+            static float WolvTargetDisplayHz() {{
+              const char* fpsEnv = getenv("WOLV_FPS_LIMIT");
+              if (fpsEnv && *fpsEnv) {{
+                int v = atoi(fpsEnv);
+                if (v > 0 && v < 45) return 30.0f;
+              }}
+              return 60.0f;
+            }}
 
-- (void)wolv_addToRunLoop:(NSRunLoop*)runloop forMode:(NSRunLoopMode)mode {{
-  const char* lock60 = getenv("WOLV_LOCK_60HZ");
-  if (!lock60 || lock60[0] != '0') {{
-    float hz = WolvTargetDisplayHz();
-    if (@available(iOS 15.0, *)) {{
-      self.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
-    }} else {{
-      self.preferredFramesPerSecond = (NSInteger)hz;
-    }}
-  }}
-  [self wolv_addToRunLoop:runloop forMode:mode];
-}}
+            - (void)wolv_addToRunLoop:(NSRunLoop*)runloop forMode:(NSRunLoopMode)mode {{
+              const char* lock60 = getenv("WOLV_LOCK_60HZ");
+              if (!lock60 || lock60[0] != '0') {{
+                float hz = WolvTargetDisplayHz();
+                if (@available(iOS 15.0, *)) {{
+                  self.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
+                }} else {{
+                  self.preferredFramesPerSecond = (NSInteger)hz;
+                }}
+              }}
+              [self wolv_addToRunLoop:runloop forMode:mode];
+            }}
 
-- (void)wolv_setPreferredFrameRateRange:(CAFrameRateRange)range API_AVAILABLE(ios(15.0)) {{
-  const char* lock60 = getenv("WOLV_LOCK_60HZ");
-  if (!lock60 || lock60[0] != '0') {{
-    float hz = WolvTargetDisplayHz();
-    range = CAFrameRateRangeMake(hz, hz, hz);
-  }}
-  [self wolv_setPreferredFrameRateRange:range];
-}}
-@end
+            - (void)wolv_setPreferredFrameRateRange:(CAFrameRateRange)range API_AVAILABLE(ios(15.0)) {{
+              const char* lock60 = getenv("WOLV_LOCK_60HZ");
+              if (!lock60 || lock60[0] != '0') {{
+                float hz = WolvTargetDisplayHz();
+                range = CAFrameRateRangeMake(hz, hz, hz);
+              }}
+              [self wolv_setPreferredFrameRateRange:range];
+            }}
+            @end
 
-@interface CAMetalLayer (WolvA19LateDrawable)
-@end
+            @interface CAMetalLayer (WolvA19LateDrawable)
+            @end
 
-@implementation CAMetalLayer (WolvA19LateDrawable)
-- (id<CAMetalDrawable>)wolv_nextDrawable {{
-  const char* late = getenv("WOLV_LATE_DRAWABLE");
-  if (!late || late[0] != '0') {{
-    static const char kWolvMetalConfiguredKey = 0;
-    if (!objc_getAssociatedObject(self, &kWolvMetalConfiguredKey)) {{
-      objc_setAssociatedObject(self, &kWolvMetalConfiguredKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-      self.presentsWithTransaction = NO;
-      if (self.maximumDrawableCount < 3) {{
-        self.maximumDrawableCount = 3;
-      }}
-    }}
-  }}
-  return [self wolv_nextDrawable];
-}}
-@end
+            @implementation CAMetalLayer (WolvA19LateDrawable)
+            - (id<CAMetalDrawable>)wolv_nextDrawable {{
+              const char* late = getenv("WOLV_LATE_DRAWABLE");
+              if (!late || late[0] != '0') {{
+                static const char kWolvMetalConfiguredKey = 0;
+                if (!objc_getAssociatedObject(self, &kWolvMetalConfiguredKey)) {{
+                  objc_setAssociatedObject(self, &kWolvMetalConfiguredKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                  self.presentsWithTransaction = NO;
+                  if (self.maximumDrawableCount < 3) {{
+                    self.maximumDrawableCount = 3;
+                  }}
+                }}
+              }}
+              return [self wolv_nextDrawable];
+            }}
+            @end
 
-namespace {{
-__attribute__((constructor))
-void WolverineA19Init() {{
-  @autoreleasepool {{
-    NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString* docDir = docs.firstObject;
-    if (docDir.length > 0) {{
-      NSString* envPath = [docDir stringByAppendingPathComponent:@"wolverine_env.txt"];
-      NSFileManager* fm = NSFileManager.defaultManager;
-      if (![fm fileExistsAtPath:envPath]) {{
-        NSString* defCfg =
-            @"# Wolverine iOS A19 MAX Performance Config (как ios_env.txt в Naruto — меняй в Файлах и перезапускай)\\n"
-             "# WOLV_FPS_LIMIT: 60 (анлок 60 FPS) или 30 (сток Xbox 360)\\n"
-             "WOLV_FPS_LIMIT={default_fps_num}\\n"
-             "# WOLV_LOCK_60HZ: 1 = жёсткий CADisplayLink 60 Гц без скачков ProMotion 48-120 Гц\\n"
-             "WOLV_LOCK_60HZ=1\\n"
-             "# WOLV_LATE_DRAWABLE: 1 = presentsWithTransaction=NO + triple buffering (3 drawable) на A19 TBDR\\n"
-             "WOLV_LATE_DRAWABLE=1\\n"
-             "# WOLV_QOS_BOOST: 1 = P-ядра (USER_INTERACTIVE) для main/PPC/GPU потоков, E-ядра для шейдеров\\n"
-             "WOLV_QOS_BOOST=1\\n"
-             "# WOLV_FAST_MATH: 1 = fast-math для Metal-шейдеров\\n"
-             "WOLV_FAST_MATH=1\\n"
-             "# WOLV_ASYNC_SHADERS: 1 = принудительно включить фоновую компиляцию шейдеров (перебивает false)\\n"
-             "WOLV_ASYNC_SHADERS=1\\n"
-             "# WOLV_AF_OVERRIDE: 0 = выключить принудительную анизотропку (разгружает GPU A19)\\n"
-             "WOLV_AF_OVERRIDE=0\\n"
-             "# --- Дополнительные флаги XeniOS Metal (убери # перед нужной строкой) ---\\n"
-             "# Уже зашиты в A19 драйвер по умолчанию: render_target_path=performance, readback_resolve=none,\\n"
-             "# readback_memexport=false, occlusion_query_enable=false, anisotropic_override=0,\\n"
-             "# async_shader_compilation=true, postprocess_scaling_and_sharpening=cas (0.35), vsync=false\\n"
-             "# Снизить разрешение до 640x480 для стабильных 60 FPS в замесах:\\n"
-             "# --internal_display_resolution=0\\n"
-             "# Или кастомные 960x540 (0.75x от 720p, как DRS в Наруто):\\n"
-             "# --internal_display_resolution=17\\n"
-             "# --internal_display_resolution_x=960\\n"
-             "# --internal_display_resolution_y=540\\n"
-             "# Апскейлер MetalFX вместо CAS (если хочется мягче картинку на низком разрешении):\\n"
-             "# --metal_presenter_use_metalfx=true\\n";
-        [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-      }}
-      NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
-      if (content.length > 0) {{
-        NSMutableArray<NSString*>* extraFlags = [NSMutableArray array];
-        NSCharacterSet* ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
-        for (NSString* rawLine in [content componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {{
-          NSString* line = [rawLine stringByTrimmingCharactersInSet:ws];
-          if (line.length == 0 || [line hasPrefix:@"#"] || [line hasPrefix:@";"]) continue;
-          if ([line hasPrefix:@"--"]) {{
-            [extraFlags addObject:line];
-            continue;
-          }}
-          NSRange eq = [line rangeOfString:@"="];
-          if (eq.location == NSNotFound || eq.location == 0) continue;
-          NSString* key = [[line substringToIndex:eq.location] stringByTrimmingCharactersInSet:ws];
-          NSString* val = [[line substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:ws];
-          if (key.length > 0) {{
-            setenv(key.UTF8String, val.UTF8String, 1);
-          }}
-        }}
-        if (extraFlags.count > 0) {{
-          NSString* joined = [extraFlags componentsJoinedByString:@"|"];
-          setenv("WOLV_METAL_OPTS", joined.UTF8String, 1);
-        }}
-      }}
-    }}
+            namespace {{
+            __attribute__((constructor))
+            void WolverineA19Init() {{
+              @autoreleasepool {{
+                NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+                NSString* docDir = docs.firstObject;
+                if (docDir.length > 0) {{
+                  NSString* envPath = [docDir stringByAppendingPathComponent:@"wolverine_env.txt"];
+                  NSFileManager* fm = NSFileManager.defaultManager;
+                  if (![fm fileExistsAtPath:envPath]) {{
+                    NSString* defCfg =
+                        @"# Wolverine iOS A19 MAX Performance Config (как ios_env.txt в Naruto — меняй в Файлах и перезапускай)\\n"
+                         "# WOLV_FPS_LIMIT: 60 (анлок 60 FPS) или 30 (сток Xbox 360)\\n"
+                         "WOLV_FPS_LIMIT={default_fps_num}\\n"
+                         "# WOLV_LOCK_60HZ: 1 = жёсткий CADisplayLink 60 Гц без скачков ProMotion 48-120 Гц\\n"
+                         "WOLV_LOCK_60HZ=1\\n"
+                         "# WOLV_LATE_DRAWABLE: 1 = presentsWithTransaction=NO + triple buffering (3 drawable) на A19 TBDR\\n"
+                         "WOLV_LATE_DRAWABLE=1\\n"
+                         "# WOLV_QOS_BOOST: 1 = P-ядра (USER_INTERACTIVE) для main/PPC/GPU потоков, E-ядра для шейдеров\\n"
+                         "WOLV_QOS_BOOST=1\\n"
+                         "# WOLV_FAST_MATH: 1 = fast-math для Metal-шейдеров\\n"
+                         "WOLV_FAST_MATH=1\\n"
+                         "# WOLV_ASYNC_SHADERS: 1 = принудительно включить фоновую компиляцию шейдеров (перебивает false)\\n"
+                         "WOLV_ASYNC_SHADERS=1\\n"
+                         "# WOLV_AF_OVERRIDE: 0 = выключить принудительную анизотропку (разгружает GPU A19)\\n"
+                         "WOLV_AF_OVERRIDE=0\\n"
+                         "# --- Дополнительные флаги XeniOS Metal (убери # перед нужной строкой) ---\\n"
+                         "# Уже зашиты в A19 драйвер по умолчанию: render_target_path=performance, readback_resolve=none,\\n"
+                         "# readback_memexport=false, occlusion_query_enable=false, anisotropic_override=0,\\n"
+                         "# async_shader_compilation=true, postprocess_scaling_and_sharpening=cas (0.35), vsync=false\\n"
+                         "# Снизить разрешение до 640x480 для стабильных 60 FPS в замесах:\\n"
+                         "# --internal_display_resolution=0\\n"
+                         "# Или кастомные 960x540 (0.75x от 720p, как DRS в Наруто):\\n"
+                         "# --internal_display_resolution=17\\n"
+                         "# --internal_display_resolution_x=960\\n"
+                         "# --internal_display_resolution_y=540\\n"
+                         "# Апскейлер MetalFX вместо CAS (если хочется мягче картинку на низком разрешении):\\n"
+                         "# --metal_presenter_use_metalfx=true\\n";
+                    [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                  }}
+                  NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
+                  if (content.length > 0) {{
+                    NSMutableArray<NSString*>* extraFlags = [NSMutableArray array];
+                    NSCharacterSet* ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+                    for (NSString* rawLine in [content componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {{
+                      NSString* line = [rawLine stringByTrimmingCharactersInSet:ws];
+                      if (line.length == 0 || [line hasPrefix:@"#"] || [line hasPrefix:@";"]) continue;
+                      if ([line hasPrefix:@"--"]) {{
+                        [extraFlags addObject:line];
+                        continue;
+                      }}
+                      NSRange eq = [line rangeOfString:@"="];
+                      if (eq.location == NSNotFound || eq.location == 0) continue;
+                      NSString* key = [[line substringToIndex:eq.location] stringByTrimmingCharactersInSet:ws];
+                      NSString* val = [[line substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:ws];
+                      if (key.length > 0) {{
+                        setenv(key.UTF8String, val.UTF8String, 1);
+                      }}
+                    }}
+                    if (extraFlags.count > 0) {{
+                      NSString* joined = [extraFlags componentsJoinedByString:@"|"];
+                      setenv("WOLV_METAL_OPTS", joined.UTF8String, 1);
+                    }}
+                  }}
+                }}
 
-    // 1. P-core QoS для главного потока A19
-    const char* qos = getenv("WOLV_QOS_BOOST");
-    if (!qos || qos[0] != '0') {{
-      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    }}
+                // 1. P-core QoS для главного потока A19
+                const char* qos = getenv("WOLV_QOS_BOOST");
+                if (!qos || qos[0] != '0') {{
+                  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                }}
 
-    // 2. Swizzle CADisplayLink (жёсткий 60Hz) и CAMetalLayer (LATE_DRAWABLE + triple-buffer)
-    static dispatch_once_t swizzleOnce;
-    dispatch_once(&swizzleOnce, ^{{
-      auto swizzle = [](Class cls, SEL origSel, SEL altSel) {{
-        Method m1 = class_getInstanceMethod(cls, origSel);
-        Method m2 = class_getInstanceMethod(cls, altSel);
-        if (m1 && m2) method_exchangeImplementations(m1, m2);
-      }};
-      swizzle([CADisplayLink class], @selector(addToRunLoop:forMode:), @selector(wolv_addToRunLoop:forMode:));
-      if (@available(iOS 15.0, *)) {{
-        swizzle([CADisplayLink class], @selector(setPreferredFrameRateRange:), @selector(wolv_setPreferredFrameRateRange:));
-      }}
-      swizzle([CAMetalLayer class], @selector(nextDrawable), @selector(wolv_nextDrawable));
-    }});
-  }}
-}}
+                // 2. Swizzle CADisplayLink (жёсткий 60Hz) и CAMetalLayer (LATE_DRAWABLE + triple-buffer)
+                static dispatch_once_t swizzleOnce;
+                dispatch_once(&swizzleOnce, ^{{
+                  auto swizzle = [](Class cls, SEL origSel, SEL altSel) {{
+                    Method m1 = class_getInstanceMethod(cls, origSel);
+                    Method m2 = class_getInstanceMethod(cls, altSel);
+                    if (m1 && m2) method_exchangeImplementations(m1, m2);
+                  }};
+                  swizzle([CADisplayLink class], @selector(addToRunLoop:forMode:), @selector(wolv_addToRunLoop:forMode:));
+                  if (@available(iOS 15.0, *)) {{
+                    swizzle([CADisplayLink class], @selector(setPreferredFrameRateRange:), @selector(wolv_setPreferredFrameRateRange:));
+                  }}
+                  swizzle([CAMetalLayer class], @selector(nextDrawable), @selector(wolv_nextDrawable));
+                }});
+              }}
+            }}
 
-[[maybe_unused]] void WolverineUpsertArg(std::vector<std::string>& args, const std::string& flag) {{
-  auto eq = flag.find('=');
-  if (eq != std::string::npos) {{
-    std::string prefix = flag.substr(0, eq + 1);
-    for (auto& a : args) {{
-      if (a.rfind(prefix, 0) == 0) {{
-        a = flag;
-        return;
-      }}
-    }}
-  }}
-  args.push_back(flag);
-}}
+            [[maybe_unused]] void WolverineUpsertArg(std::vector<std::string>& args, const std::string& flag) {{
+              auto eq = flag.find('=');
+              if (eq != std::string::npos) {{
+                std::string prefix = flag.substr(0, eq + 1);
+                for (auto& a : args) {{
+                  if (a.rfind(prefix, 0) == 0) {{
+                    a = flag;
+                    return;
+                  }}
+                }}
+              }}
+              args.push_back(flag);
+            }}
 
-[[maybe_unused]] void WolverineApplyEnvRendererOptions(std::vector<std::string>& args) {{
-  const char* asyncEnv = getenv("WOLV_ASYNC_SHADERS");
-  if (!asyncEnv || asyncEnv[0] != '0') {{
-    WolverineUpsertArg(args, "--async_shader_compilation=true");
-  }}
-  const char* afEnv = getenv("WOLV_AF_OVERRIDE");
-  if (afEnv && *afEnv) {{
-    WolverineUpsertArg(args, std::string("--anisotropic_override=") + afEnv);
-  }} else {{
-    WolverineUpsertArg(args, "--anisotropic_override=0");
-  }}
-  const char* extra = getenv("WOLV_METAL_OPTS");
-  if (extra && *extra) {{
-    std::string s(extra);
-    size_t pos = 0;
-    while (pos < s.size()) {{
-      size_t bar = s.find('|', pos);
-      std::string tok = (bar == std::string::npos) ? s.substr(pos) : s.substr(pos, bar - pos);
-      if (tok.rfind("--", 0) == 0) {{
-        WolverineUpsertArg(args, tok);
-      }}
-      if (bar == std::string::npos) break;
-      pos = bar + 1;
-    }}
-  }}
-}}
-}}  // namespace
+            [[maybe_unused]] void WolverineApplyEnvRendererOptions(std::vector<std::string>& args) {{
+              const char* asyncEnv = getenv("WOLV_ASYNC_SHADERS");
+              if (!asyncEnv || asyncEnv[0] != '0') {{
+                WolverineUpsertArg(args, "--async_shader_compilation=true");
+              }}
+              const char* afEnv = getenv("WOLV_AF_OVERRIDE");
+              if (afEnv && *afEnv) {{
+                WolverineUpsertArg(args, std::string("--anisotropic_override=") + afEnv);
+              }} else {{
+                WolverineUpsertArg(args, "--anisotropic_override=0");
+              }}
+              const char* extra = getenv("WOLV_METAL_OPTS");
+              if (extra && *extra) {{
+                std::string s(extra);
+                size_t pos = 0;
+                while (pos < s.size()) {{
+                  size_t bar = s.find('|', pos);
+                  std::string tok = (bar == std::string::npos) ? s.substr(pos) : s.substr(pos, bar - pos);
+                  if (tok.rfind("--", 0) == 0) {{
+                    WolverineUpsertArg(args, tok);
+                  }}
+                  if (bar == std::string::npos) break;
+                  pos = bar + 1;
+                }}
+              }}
+            }}
+            }}  // namespace
 
-extern "C" unsigned char WolverineGetFrameInterval() noexcept {{
-  static unsigned char cached = []() -> unsigned char {{
-    const char* e = getenv("WOLV_FPS_LIMIT");
-    if (e && *e) {{
-      int v = atoi(e);
-      if (v >= 45) return 1u;
-      if (v > 0) return 2u;
-    }}
-    return {default_interval};
-  }}();
-  return cached;
-}}
+            extern "C" unsigned char WolverineGetFrameInterval() noexcept {{
+              static unsigned char cached = []() -> unsigned char {{
+                const char* e = getenv("WOLV_FPS_LIMIT");
+                if (e && *e) {{
+                  int v = atoi(e);
+                  if (v >= 45) return 1u;
+                  if (v > 0) return 2u;
+                }}
+                return {default_interval};
+              }}();
+              return cached;
+            }}
 
-NSString* ResolveWolverineFrameworksDir() {{
-  Dl_info info{{}};
-  if (dladdr(reinterpret_cast<const void*>(&ResolveWolverineFrameworksDir), &info) && info.dli_fname) {{
-    NSString* selfPath = [NSString stringWithUTF8String:info.dli_fname];
-    NSString* dir = [selfPath stringByDeletingLastPathComponent];
-    if ([NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"]]) {{
-      return dir;
-    }}
-    NSString* sub = [dir stringByAppendingPathComponent:@"Frameworks"];
-    if ([NSFileManager.defaultManager fileExistsAtPath:sub]) {{
-      return sub;
-    }}
-  }}
-  return NSBundle.mainBundle.privateFrameworksPath ?: @"";
-}}
-"""
+            NSString* ResolveWolverineFrameworksDir() {{
+              Dl_info info{{}};
+              if (dladdr(reinterpret_cast<const void*>(&ResolveWolverineFrameworksDir), &info) && info.dli_fname) {{
+                NSString* selfPath = [NSString stringWithUTF8String:info.dli_fname];
+                NSString* dir = [selfPath stringByDeletingLastPathComponent];
+                if ([NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"]]) {{
+                  return dir;
+                }}
+                NSString* sub = [dir stringByAppendingPathComponent:@"Frameworks"];
+                if ([NSFileManager.defaultManager fileExistsAtPath:sub]) {{
+                  return sub;
+                }}
+              }}
+              return NSBundle.mainBundle.privateFrameworksPath ?: @"";
+            }}
+          """)
           assert "void AppendGraphicsDriver(" in w_main
           w_main = w_main.replace("void AppendGraphicsDriver(", env_and_helpers + "\nvoid AppendGraphicsDriver(", 1)
           w_main = w_main.replace("NSBundle.mainBundle.privateFrameworksPath", "ResolveWolverineFrameworksDir()")
