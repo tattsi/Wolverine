@@ -25,6 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build_logs
+          touch build_logs/host_alloc_patch.log
 
           CUR_SDK=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
           CUR_MAJOR=${CUR_SDK%%.*}
@@ -311,7 +312,7 @@ jobs:
             workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
             workspace/x-men-origins-wolverine/local/rexglue-source/include
             workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-wolverine-xenith-lc-v1-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+          key: rexglue-0131-wolverine-xenith-lc-v2-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build ReXGlue 0.13.1 iOS runtime
         if: ${{ steps.cache-rexglue-wolverine.outputs.cache-hit != 'true' }}
@@ -379,6 +380,170 @@ jobs:
                       with open(dynlib_path, "w", encoding="utf-8") as f:
                           f.write(before + helper + new_after)
                       print(f"[OK] Patched {count} dlopen() call(s) in {dynlib_path}")
+
+          # LiveContainer fix: отключаем глобальные перегрузки operator new/delete в rexglue_host_alloc_stub.cpp и host_alloc.cpp
+          # В LiveContainer системный /usr/lib/libc++.1.dylib уже привязан к libsystem_malloc до dlopen(xenith);
+          # кастомный operator new из librex*.dylib ломает std::string::__grow_by_and_replace (POINTER_BEING_FREED_WAS_NOT_ALLOCATED).
+          def disable_global_new_delete(src):
+              n = len(src)
+              in_code = [True] * n
+              i = 0
+              while i < n:
+                  c = src[i]
+                  if c == '/' and i + 1 < n and src[i + 1] == '/':
+                      j = src.find('\n', i)
+                      j = n if j == -1 else j
+                      for k in range(i, j):
+                          in_code[k] = False
+                      i = j
+                  elif c == '/' and i + 1 < n and src[i + 1] == '*':
+                      j = src.find('*/', i + 2)
+                      j = n if j == -1 else j + 2
+                      for k in range(i, j):
+                          in_code[k] = False
+                      i = j
+                  elif c in ('"', "'"):
+                      q = c
+                      in_code[i] = False
+                      i += 1
+                      while i < n:
+                          in_code[i] = False
+                          if src[i] == '\\' and i + 1 < n:
+                              i += 1
+                              in_code[i] = False
+                          elif src[i] == q:
+                              i += 1
+                              break
+                          i += 1
+                  else:
+                      i += 1
+
+              depth = [0] * (n + 1)
+              d = 0
+              for idx in range(n):
+                  depth[idx] = d
+                  if in_code[idx]:
+                      if src[idx] == '{':
+                          d += 1
+                      elif src[idx] == '}':
+                          d = max(0, d - 1)
+              depth[n] = d
+
+              op_pat = re.compile(r'\boperator\s+(?:new|delete)\s*(?:\[\s*\])?\s*\(')
+              spans = []
+              for m in op_pat.finditer(src):
+                  pos = m.start()
+                  if not in_code[pos] or depth[pos] != 0:
+                      continue
+                  prev = src[:pos].rstrip()
+                  if prev.endswith('::'):
+                      before_colons = prev[:-2].rstrip()
+                      if before_colons and (before_colons[-1].isalnum() or before_colons[-1] in ('_', '>')):
+                          continue
+                  p = m.end() - 1
+                  pdepth = 0
+                  while p < n:
+                      if in_code[p]:
+                          if src[p] == '(':
+                              pdepth += 1
+                          elif src[p] == ')':
+                              pdepth -= 1
+                              if pdepth == 0:
+                                  p += 1
+                                  break
+                      p += 1
+                  q = p
+                  brace_start = -1
+                  while q < n:
+                      if in_code[q]:
+                          if src[q] == '{':
+                              brace_start = q
+                              break
+                          elif src[q] == ';':
+                              break
+                      q += 1
+                  if brace_start == -1:
+                      continue
+                  b = brace_start
+                  bdepth = 0
+                  body_end = -1
+                  while b < n:
+                      if in_code[b]:
+                          if src[b] == '{':
+                              bdepth += 1
+                          elif src[b] == '}':
+                              bdepth -= 1
+                              if bdepth == 0:
+                                  body_end = b + 1
+                                  break
+                      b += 1
+                  if body_end == -1:
+                      continue
+                  sig_start = pos
+                  k = pos - 1
+                  while k >= 0:
+                      if in_code[k]:
+                          if src[k] in (';', '}', '{'):
+                              sig_start = k + 1
+                              break
+                          if src[k] == '\n':
+                              ls = src.rfind('\n', 0, k) + 1
+                              if src[ls:k].lstrip().startswith('#'):
+                                  sig_start = k + 1
+                                  break
+                      k -= 1
+                  else:
+                      sig_start = 0
+                  while sig_start < pos and src[sig_start] in (' ', '\t', '\r', '\n'):
+                      sig_start += 1
+                  spans.append((sig_start, body_end))
+
+              if not spans:
+                  return src, 0
+              spans.sort()
+              merged = [spans[0]]
+              for s, e in spans[1:]:
+                  if s <= merged[-1][1]:
+                      merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                  else:
+                      merged.append((s, e))
+              out = []
+              cur = 0
+              for s, e in merged:
+                  out.append(src[cur:s])
+                  out.append("\n#if 0  // Disabled for LiveContainer libc++ allocator compatibility\n")
+                  out.append(src[s:e])
+                  out.append("\n#endif\n")
+                  cur = e
+              out.append(src[cur:])
+              return "".join(out), len(merged)
+
+          log_lines = []
+          total_removed = 0
+          for root_dir in (os.path.join(rex_src, "cmake"), os.path.join(rex_src, "src"), "deps/rexglue-sdk"):
+              if not os.path.isdir(root_dir):
+                  continue
+              for dp, dn, fns in os.walk(root_dir):
+                  dn[:] = [x for x in dn if x not in (".git", "thirdparty", "out", "build")]
+                  for fn in sorted(fns):
+                      if not fn.endswith((".c", ".cc", ".cpp", ".cxx", ".mm")):
+                          continue
+                      fp = os.path.join(dp, fn)
+                      txt = open(fp, encoding="utf-8", errors="replace").read()
+                      if "host_alloc" in fn.lower():
+                          log_lines.append(f"=== ORIGINAL {fp} ===\n{txt}\n")
+                      if "operator" in txt and ("new" in txt or "delete" in txt):
+                          new_txt, cnt = disable_global_new_delete(txt)
+                          if cnt > 0:
+                              with open(fp, "w", encoding="utf-8") as f:
+                                  f.write(new_txt)
+                              total_removed += cnt
+                              msg = f"[PATCH] Disabled {cnt} global operator new/delete override(s) in {fp}"
+                              print(msg)
+                              log_lines.append(msg + "\n")
+          with open("build_logs/host_alloc_patch.log", "w", encoding="utf-8") as f:
+              f.write("".join(log_lines) + f"\nTotal disabled overrides: {total_removed}\n")
+          print(f"[OK] Total global operator new/delete overrides disabled: {total_removed}")
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -394,6 +559,7 @@ jobs:
             -DREXGLUE_ENABLE_TRACY=OFF \
             -DIconv_IS_BUILT_IN=OFF \
             -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
+            -DCMAKE_CXX_FLAGS="-Wno-unused-function" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path" \
             -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
             2>&1 | tee build_logs/rexglue_cmake.log
@@ -409,6 +575,15 @@ jobs:
           fi
           test -f "$REX_SRC/out/ios-arm64/librexbase.dylib"
 
+          # Проверяем, что ни одна librex*.dylib не экспортирует глобальный operator new/delete (иначе LiveContainer упадёт в libc++)
+          BAD_EXPORTS=$(nm -gU "$REX_SRC"/out/ios-arm64/librex*.dylib 2>/dev/null | grep -E ' [TtSsWw] (__Zn[wa]|__Zd[la])' || true)
+          if [ -n "$BAD_EXPORTS" ]; then
+            echo "::error::Найдены экспорты operator new/delete в librex*.dylib — LiveContainer упадёт в libc++!"
+            echo "$BAD_EXPORTS" | tee -a build_logs/host_alloc_patch.log
+            exit 1
+          fi
+          echo "[OK] Zero global operator new/delete exports in librex*.dylib" | tee -a build_logs/host_alloc_patch.log
+
           # Освобождаем место на диске после сборки ReXGlue
           rm -rf "$REX_SRC/out/build" "$REX_SRC/.git" deps/moltenvk
           df -h
@@ -422,17 +597,41 @@ jobs:
             workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
             workspace/x-men-origins-wolverine/local/rexglue-source/include
             workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-wolverine-xenith-lc-v1-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+          key: rexglue-0131-wolverine-xenith-lc-v2-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
       - name: Restore cached Xenith XeniOS Metal driver
         id: cache-xenith-metal
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v1-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v2-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          restore-keys: |
+            xenith-metal-driver-ios26-v1-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+
+      - name: Verify cached Metal driver ABI compatibility (LiveContainer)
+        id: check-xenith-metal
+        run: |
+          set -euo pipefail
+          METAL_DYLIB="workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
+          if [ ! -f "$METAL_DYLIB" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BAD_REFS=$(nm -m "$METAL_DYLIB" 2>/dev/null | grep -E 'from librex.*(__Zn[wa]|__Zd[la])' || true)
+          BAD_EXPS=$(nm -gU "$METAL_DYLIB" 2>/dev/null | grep -E ' [TtSsWw] (__Zn[wa]|__Zd[la])' || true)
+          if [ -n "$BAD_REFS" ] || [ -n "$BAD_EXPS" ]; then
+            echo "[REBUILD] Cached Metal driver binds/exports operator new/delete via librex* — rebuilding cleanly..."
+            echo "$BAD_REFS"
+            echo "$BAD_EXPS"
+            rm -rf workspace/xenith/local/xenios-gpu/ios
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "[OK] Cached Metal driver ABI clean (uses system libc++ operator new/delete)."
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Ensure Metal Toolchain is available
-        if: ${{ steps.cache-xenith-metal.outputs.cache-hit != 'true' }}
+        if: ${{ steps.check-xenith-metal.outputs.ready != 'true' }}
         run: |
           set -euo pipefail
           if xcrun -sdk iphoneos metal --version && xcrun -sdk macosx metal --version; then
@@ -442,7 +641,7 @@ jobs:
           sudo xcodebuild -downloadComponent MetalToolchain
 
       - name: Build Xenith XeniOS Metal driver (librexgpu-xenos-metal.dylib)
-        if: ${{ steps.cache-xenith-metal.outputs.cache-hit != 'true' }}
+        if: ${{ steps.check-xenith-metal.outputs.ready != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -575,7 +774,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v1-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v2-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore cached WolverineiOS object files
         id: cache-wolverine-obj
@@ -798,6 +997,18 @@ jobs:
           print("=== Frameworks count ===", len(dylibs))
           for dl in dylibs:
               print(" ", os.path.basename(dl), "rpaths=", get_rpaths(dl))
+
+          print("=== Allocator ABI audit (LiveContainer) ===")
+          import re as _re
+          bad_alloc_bins = []
+          for p in [app_bin] + dylibs:
+              nm_out = subprocess.run(["nm", "-gU", p], capture_output=True, text=True).stdout
+              hits = [ln for ln in nm_out.splitlines() if _re.search(r' [TtSsWw] (__Zn[wa]|__Zd[la])', ln)]
+              if hits:
+                  bad_alloc_bins.append((os.path.basename(p), hits))
+                  print(f"  [WARN] {os.path.basename(p)} exports {len(hits)} operator new/delete symbol(s)")
+          if not bad_alloc_bins:
+              print("  [OK] 0 operator new/delete exports across xenith and all Frameworks/*.dylib")
           PYEOF
 
           (
@@ -817,6 +1028,7 @@ jobs:
             build_logs/xenith_patch_audit.log
             build_logs/xenith_prepare.log
             build_logs/macho_rpath_audit.log
+            build_logs/host_alloc_patch.log
           retention-days: 7
 
       - name: Upload diagnostic logs on failure
