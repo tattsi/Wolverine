@@ -60,15 +60,7 @@ jobs:
       - name: Install build tools
         run: |
           set -euo pipefail
-          brew install cmake ninja ccache
-
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/ccache
-          key: xmow-ios-ccache-${{ github.event.inputs.recomp_opt }}-v4
-          restore-keys: |
-            xmow-ios-ccache-
+          brew install cmake ninja
 
       - name: Clone XMOW-nx and iOS template repo
         run: |
@@ -176,18 +168,13 @@ jobs:
               assert os.path.isfile(os.path.join(gen_dir, req)), f"{req} missing!"
           audit.append(f"[OK] Generated {len(os.listdir(gen_dir))} files in {gen_dir}")
 
-          # Проверяем реальное определение __imp__sub_82B45838 в сгенерированных .cpp (гарантирует успешную линковку)
+          # 3. Чистый game_fixes.cpp под Wolverine (если __imp__sub_82B45838 реально существует — цепляем yield-хук)
           has_spin_impl = False
           for cpp in glob.glob(os.path.join(gen_dir, "*.cpp")):
-              txt = open(cpp, encoding="utf-8", errors="ignore").read()
-              if "__imp__sub_82B45838" in txt:
+              if "__imp__sub_82B45838" in open(cpp, encoding="utf-8", errors="ignore").read():
                   has_spin_impl = True
-                  audit.append(f"[OK] Found __imp__sub_82B45838 definition in {os.path.basename(cpp)}")
+                  audit.append(f"[OK] Found __imp__sub_82B45838 in {os.path.basename(cpp)}")
                   break
-          if not has_spin_impl:
-              audit.append("[INFO] __imp__sub_82B45838 not found in generated .cpp — skipping spin hook safely")
-
-          # 3. Пишем game_fixes.cpp под Wolverine (без NFSMW-адресов)
           if has_spin_impl:
               game_fixes = "\n".join([
                   '// X-Men Origins: Wolverine (Title ID 41560816) - iOS game fixes.',
@@ -195,8 +182,6 @@ jobs:
                   '',
                   '#include <sched.h>',
                   '',
-                  '// Direct3D GPU spin callback (из XMOW-nx xmow_perf_hooks.cpp):',
-                  '// возвращает 1, пока ждёт GPU; отдаём ядро, чтобы поток Metal/GPU не голодал.',
                   'REX_EXTERN(__imp__sub_82B45838);',
                   'REX_HOOK_RAW(sub_82B45838) {',
                   '  __imp__sub_82B45838(ctx, base);',
@@ -207,6 +192,7 @@ jobs:
                   '',
               ])
           else:
+              audit.append("[INFO] __imp__sub_82B45838 not present as weak alias — using clean game_fixes.cpp")
               game_fixes = "\n".join([
                   '// X-Men Origins: Wolverine (Title ID 41560816) - iOS game fixes.',
                   '#include "xmow_pch.h"',
@@ -247,7 +233,7 @@ jobs:
           with open("work/ios-app/Info.plist.in", "w", encoding="utf-8") as f:
               f.write(plist)
 
-          # 7. Адаптируем work/ios-app/main.mm (автопоиск любого .iso или папки game_root/ в Documents)
+          # 7. Адаптируем work/ios-app/main.mm (автопоиск любого .iso или распакованной папки game_root/ в Documents)
           main_mm = open("work/ios-app/main.mm", encoding="utf-8").read()
           main_mm = main_mm.replace('#include "nfsmw_init.h"', '#include "xmow_init.h"')
           main_mm = main_mm.replace('class NfsmwApp', 'class XmowApp')
@@ -323,9 +309,26 @@ jobs:
                   with open(path, "w", encoding="utf-8") as f:
                       f.write(new_txt)
                   audit.append(f"[PATCH] Updated strings/IDs in ios-app/{bn}")
-              for i, line in enumerate(new_txt.splitlines(), 1):
-                  if "nfsmw" in line.lower() or "454107d9" in line.lower():
-                      audit.append(f"[NOTE] ios-app/{bn}:{i}: {line.strip()}")
+
+          # 8. Патчим work/metal-driver/build-ios.sh под AppleClang (-std=gnu++2a -> убрать любой -std= для C, плюс -Wno-error для stb_image_write.c и убрать | tail -3)
+          md_sh_path = "work/metal-driver/build-ios.sh"
+          md_sh = open(md_sh_path, encoding="utf-8").read()
+          md_sh_new = md_sh.replace(
+              "sed 's/-std=gnu++20//'",
+              "sed -E 's/-std=[^ ]+//g'"
+          )
+          md_sh_new = md_sh_new.replace(
+              "-c $D/shim/stb_image_write.c",
+              "-Wno-error -c $D/shim/stb_image_write.c"
+          )
+          md_sh_new = md_sh_new.replace(
+              "python3 $D/recompile.py $XB $D/shim $OBJ | tail -3",
+              "python3 $D/recompile.py $XB $D/shim $OBJ"
+          )
+          assert md_sh_new != md_sh, "Failed to patch work/metal-driver/build-ios.sh!"
+          with open(md_sh_path, "w", encoding="utf-8") as f:
+              f.write(md_sh_new)
+          audit.append("[PATCH] Patched work/metal-driver/build-ios.sh (fixed -std=gnu++2a for C & pipefail on recompile.py)")
 
           audit.append("[OK] All XMOW workspace files adapted cleanly.")
           out = "\n".join(audit)
@@ -334,6 +337,7 @@ jobs:
               f.write(out + "\n")
           PYEOF
 
+      # Оставляем ключ v4, чтобы мгновенно подхватить уже собранный и закэшированный ReXGlue 0.13.1 с прошлого прогона
       - name: Restore cached ReXGlue 0.13.1 iOS runtime libraries
         id: cache-rexglue-ios
         uses: actions/cache/restore@v4
@@ -358,13 +362,9 @@ jobs:
             git -C work/local/rexglue-source apply "$PWD/$patch"
           done
 
-          # Проверяем XMA2 (src/kernel/xma/context.cpp) и VFS (cache:) в ReXGlue 0.13.1
+          # Патч XMA2 из XMOW-nx (не перетираем guest output_buffer_read_offset)
           python3 - << 'PYEOF'
           import os
-
-          log = []
-
-          # 1. Патч XMA2 из XMOW-nx (только при точном совпадении строки)
           xma_path = "work/local/rexglue-source/src/kernel/xma/context.cpp"
           if os.path.isfile(xma_path):
               txt = open(xma_path, encoding="utf-8", errors="ignore").read()
@@ -372,34 +372,7 @@ jobs:
               if target in txt:
                   with open(xma_path, "w", encoding="utf-8") as f:
                       f.write(txt.replace(target, "// XMOW fix: guest owns output_buffer_read_offset", 1))
-                  log.append(f"[OK] Patched XMA2 output_buffer_read_offset in {xma_path}")
-              else:
-                  log.append(f"[INFO] {xma_path}: output_buffer_read_offset already handled or refactored in 0.13.1")
-                  for i, l in enumerate(txt.splitlines(), 1):
-                      if "output_buffer_read_offset" in l:
-                          log.append(f"  L{i}: {l.strip()}")
-          else:
-              log.append(f"[WARN] {xma_path} not found")
-
-          # 2. Инспекция VFS / cache: в ReXGlue 0.13.1
-          for p in [
-              "work/local/rexglue-source/src/kernel/title_runtime.cpp",
-              "work/local/rexglue-source/src/app/title_app.cpp",
-          ]:
-              if not os.path.isfile(p):
-                  continue
-              txt = open(p, encoding="utf-8", errors="ignore").read()
-              hits = []
-              for i, l in enumerate(txt.splitlines(), 1):
-                  if any(k in l.lower() for k in ["cache:", "cache_root", "harddisk", "symlink", "symbolic", "mount", "hostprovider"]):
-                      hits.append(f"  L{i}: {l.rstrip()}")
-              log.append(f"[INFO] VFS lines in {p} ({len(hits)} matches):")
-              log.extend(hits[:40])
-
-          out = "\n".join(log)
-          print(out)
-          with open("build_logs/vfs_cache_patch.log", "w", encoding="utf-8") as f:
-              f.write(out + "\n")
+                  print(f"[OK] Patched XMA2 in {xma_path}")
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -479,7 +452,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Резолвим полный 40-символьный SHA для 0761cac через GitHub API (git fetch не принимает 7-символьный хэш)
           FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/xenios-jp/XeniOS/commits/0761cac" \
             | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))")
@@ -492,7 +464,6 @@ jobs:
             git -C deps/XeniOS fetch --depth 1 origin "$FULL_SHA" 2>&1 | tee -a build_logs/xenios_setup.log
             git -C deps/XeniOS checkout FETCH_HEAD 2>&1 | tee -a build_logs/xenios_setup.log
           else
-            echo "Fallback: full clone of XeniOS..." | tee -a build_logs/xenios_setup.log
             rm -rf deps/XeniOS
             git clone https://github.com/xenios-jp/XeniOS.git deps/XeniOS 2>&1 | tee -a build_logs/xenios_setup.log
             git -C deps/XeniOS checkout 0761cac 2>&1 | tee -a build_logs/xenios_setup.log
@@ -540,54 +511,113 @@ jobs:
               2>&1 | tee "$GITHUB_WORKSPACE/build_logs/xenios_ios_cmake.log"
 
             python3 -c "import runpy; m=runpy.run_path('xenia-build.py'); m.get('generate_version_h', lambda *a: None)('build-ios')" || true
-
-            # Собираем базовые таргеты (они тянут транзитивные .a библиотеки)
-            cmake --build build-ios --parallel "$(sysctl -n hw.ncpu)" --target \
-              xenia-gpu xenia-ui-metal xenia-ui xenia-base \
-              2>&1 | tee "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
-
-            # Проверяем все 11 .a библиотек из metal-driver/build-ios.sh; недостающие ищем по имени цели в Ninja
-            mkdir -p build-ios/obj/iOS
-            NEEDED_LIBS="libxenia-ui-metal.a libxenia-ui.a libxenia-base.a libspirv2air.a libairbc.a libmtlb.a libglslang-spirv.a libfmt.a libsnappy.a libxxhash.a libzlib-ng.a"
-            MISSING_TARGETS=""
-            for lib in $NEEDED_LIBS; do
-              if [ ! -f "build-ios/obj/iOS/$lib" ]; then
-                FOUND_BUILT=$(find build-ios -type f -name "$lib" | head -n 1 || true)
-                if [ -n "$FOUND_BUILT" ]; then
-                  cp -a "$FOUND_BUILT" "build-ios/obj/iOS/$lib"
-                else
-                  TGT=$(ninja -C build-ios -t targets all | awk -F: -v l="$lib" '$1 ~ "(^|/)" l "$" {print $1; exit}')
-                  if [ -n "$TGT" ]; then
-                    MISSING_TARGETS="$MISSING_TARGETS $TGT"
-                  else
-                    echo "::warning::Библиотека $lib не найдена в Ninja targets!" | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
-                  fi
-                fi
-              fi
-            done
-            if [ -n "$MISSING_TARGETS" ]; then
-              echo "Building remaining required archives:$MISSING_TARGETS" | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
-              ninja -C build-ios -j"$(sysctl -n hw.ncpu)" $MISSING_TARGETS \
-                2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
-              for lib in $NEEDED_LIBS; do
-                if [ ! -f "build-ios/obj/iOS/$lib" ]; then
-                  FOUND_BUILT=$(find build-ios -type f -name "$lib" | head -n 1 || true)
-                  if [ -n "$FOUND_BUILT" ]; then
-                    cp -a "$FOUND_BUILT" "build-ios/obj/iOS/$lib"
-                  fi
-                fi
-              done
-            fi
-
-            ls -lh build-ios/obj/iOS/ 2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
           )
 
-          # 3. Собираем librexgpu-xenos-metal.dylib через скрипт из шаблона
+          # 3. Двухфазная сборка XeniOS iOS (heredoc строго на 10 пробелах вне подшелла):
+          #    Фаза A — сначала генерим ВСЕ шейдерные и сгенерированные .h (apply_gamma_pwl_cs.h и т.д.),
+          #             чтобы xenia-ui-metal и metal-driver/recompile.py гарантированно видели все байткод-заголовки!
+          #    Фаза B — собираем xenia-gpu-metal, xenia-gpu, xenia-ui-metal, xenia-ui, xenia-base.
+          #    Фаза C — проверяем и при необходимости дособираем все 11 .a архивов для metal-driver/build-ios.sh.
+          python3 - << 'PYEOF' 2>&1 | tee build_logs/xenios_ios_build.log
+          import os, re, shutil, subprocess
+
+          os.chdir("deps/XeniOS")
+          ncpu = str(os.cpu_count() or 4)
+          raw_targets = subprocess.check_output(["ninja", "-C", "build-ios", "-t", "targets", "all"], text=True)
+          all_targets = [l.split(":", 1)[0].strip() for l in raw_targets.splitlines() if ":" in l]
+          target_set = set(all_targets)
+
+          # Фаза A: все сгенерированные шейдерные заголовки и shader-таргеты
+          shader_targets = []
+          for t in all_targets:
+              tl = t.lower()
+              if t.endswith(".h") and ("shader" in tl or "bytecode" in tl or tl.startswith("generated/")):
+                  shader_targets.append(t)
+              elif ("shader" in tl) and ("/" not in t) and ("shader-cc" not in tl) and ("test" not in tl) and ("trace" not in tl):
+                  shader_targets.append(t)
+          shader_targets = sorted(set(shader_targets))
+          print(f"[Phase A] Building {len(shader_targets)} shader/generated header targets first...", flush=True)
+          if shader_targets:
+              for i in range(0, len(shader_targets), 100):
+                  chunk = shader_targets[i:i + 100]
+                  subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + chunk, check=True)
+
+          # Проверяем наличие apply_gamma_pwl_cs.h (главная причина падения прошлого прогона)
+          found_gamma = []
+          for root_dir in ("build-ios", "src"):
+              for dp, _, fns in os.walk(root_dir):
+                  if "apply_gamma_pwl_cs.h" in fns:
+                      found_gamma.append(os.path.join(dp, "apply_gamma_pwl_cs.h"))
+          print(f"[Phase A] apply_gamma_pwl_cs.h check: {found_gamma}", flush=True)
+          if not found_gamma:
+              print("[WARN] apply_gamma_pwl_cs.h not found after Phase A! Matching ninja targets:", flush=True)
+              for t in all_targets:
+                  if "gamma" in t.lower() or "bytecode" in t.lower():
+                      print("  target:", t, flush=True)
+
+          # Фаза B: собираем xenia-gpu-metal + базовые библиотеки (динамически проверяем точные имена целей)
+          core_candidates = ["xenia-base", "xenia-ui", "xenia-gpu", "xenia-gpu-metal", "xenia-ui-metal"]
+          for t in all_targets:
+              if re.match(r"^xenia-gpu.*metal$", t) and t not in core_candidates:
+                  core_candidates.append(t)
+          core_targets = [t for t in core_candidates if t in target_set]
+          print(f"[Phase B] Building core targets: {core_targets}", flush=True)
+          subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + core_targets, check=True)
+
+          # Фаза C: проверяем все 11 .a архивов для metal-driver/build-ios.sh и дособираем недостающие
+          needed_libs = [
+              "libxenia-ui-metal.a", "libxenia-ui.a", "libxenia-base.a",
+              "libspirv2air.a", "libairbc.a", "libmtlb.a",
+              "libglslang-spirv.a", "libfmt.a", "libsnappy.a",
+              "libxxhash.a", "libzlib-ng.a",
+          ]
+          os.makedirs("build-ios/obj/iOS", exist_ok=True)
+
+          def find_built(libname):
+              for dp, _, fns in os.walk("build-ios"):
+                  if libname in fns:
+                      return os.path.join(dp, libname)
+              return None
+
+          missing_targets = []
+          for lib in needed_libs:
+              dst = os.path.join("build-ios/obj/iOS", lib)
+              if os.path.isfile(dst):
+                  continue
+              built = find_built(lib)
+              if built:
+                  shutil.copy2(built, dst)
+                  continue
+              matches = [t for t in all_targets if t == lib or t.endswith("/" + lib)]
+              if matches:
+                  missing_targets.append(matches[0])
+              else:
+                  print(f"[WARN] Archive {lib} not found in ninja targets!", flush=True)
+
+          if missing_targets:
+              print(f"[Phase C] Building remaining required archives: {missing_targets}", flush=True)
+              subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + missing_targets, check=True)
+              for lib in needed_libs:
+                  dst = os.path.join("build-ios/obj/iOS", lib)
+                  if not os.path.isfile(dst):
+                      built = find_built(lib)
+                      if built:
+                          shutil.copy2(built, dst)
+
+          still_missing = [lib for lib in needed_libs if not os.path.isfile(os.path.join("build-ios/obj/iOS", lib))]
+          if still_missing:
+              raise SystemExit(f"ERROR: Missing required XeniOS iOS archives: {still_missing}")
+          print("[OK] All 11 required XeniOS iOS archives are ready in build-ios/obj/iOS/!", flush=True)
+          PYEOF
+
+          ls -lh deps/XeniOS/build-ios/obj/iOS/ 2>&1 | tee -a build_logs/xenios_ios_build.log
+
+          # 4. Собираем librexgpu-xenos-metal.dylib через пропатченный скрипт из шаблона
           XENIOS_SOURCE="$PWD/deps/XeniOS" \
           XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
           REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
           REXGLUE_SOURCE="$PWD/work/local/rexglue-source" \
-            sh work/metal-driver/build-ios.sh \
+            bash -eo pipefail work/metal-driver/build-ios.sh \
             2>&1 | tee build_logs/metal_driver_build.log
 
           test -f work/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
@@ -602,9 +632,6 @@ jobs:
           key: xenios-0761cac-metal-driver-ios26-v4-${{ hashFiles('deps/ios-template/metal-driver/**') }}
 
       - name: Configure & build XMOW iOS app (Wolverine)
-        env:
-          CCACHE_SLOPPINESS: "pch_defines,time_macros,include_file_mtime,include_file_ctime"
-          CCACHE_MAXSIZE: "4G"
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
@@ -614,14 +641,13 @@ jobs:
             EXTRA_ARGS+=("-DXMOW_METAL_DRIVER=$METAL_DYLIB")
           fi
 
+          # Собираем напрямую без ccache (исключаем конфликты Clang PCH + Objective-C++ ARC)
           cmake -S work/ios-app -B work/local/build-ios -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DREXGLUE_RECOMP_OPTIMIZATION="${{ github.event.inputs.recomp_opt }}" \
             -DREXGLUE_SDK="$REXGLUE_SDK_ROOT" \
             -DREXGLUE_IOS_SOURCE="$PWD/work/local/rexglue-source" \
@@ -633,8 +659,6 @@ jobs:
           echo "Building xmow.app with $JOBS parallel jobs..."
           cmake --build work/local/build-ios --parallel "$JOBS" \
             2>&1 | tee build_logs/ios_app_build.log
-
-          ccache --show-stats || true
 
       - name: Package unsigned Wolverine-iOS.ipa
         run: |
@@ -667,7 +691,6 @@ jobs:
             dist/Wolverine-iOS-unsigned.ipa
             dist/Wolverine.entitlements
             build_logs/codegen.log
-            build_logs/vfs_cache_patch.log
             build_logs/ios_app_patch_audit.log
           retention-days: 7
 
