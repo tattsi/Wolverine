@@ -1,0 +1,192 @@
+name: XMOW iOS Port (ReXGlue + XeniOS Metal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Этап: stage1_probe_codegen (разведка и тест codegen) или stage2_build_ipa (полная сборка)"
+        required: true
+        default: "stage1_probe_codegen"
+        type: choice
+        options:
+          - stage1_probe_codegen
+          - stage2_build_ipa
+      ios_template_repo:
+        description: "Репа-донор из ibuhs/NativeiOSPorts (например, ibuhs/NFSMWiOS или репа Batman Arkham City)"
+        required: true
+        default: "ibuhs/NFSMWiOS"
+        type: string
+      rexglue_version:
+        description: "Версия ReXGlue SDK (ibuhs-патчи рассчитаны на 0.13.1)"
+        required: true
+        default: "v0.13.1"
+        type: string
+      xex_url:
+        description: "Опционально: прямая ссылка на default.xex (не нужна, если файл залит прямо в репу)"
+        required: false
+        type: string
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Check Apple Silicon runner & SDK
+        run: |
+          uname -m
+          xcrun --sdk iphoneos --show-sdk-path
+          df -h
+
+      - name: Install tools
+        run: |
+          brew install cmake ninja
+
+      - name: Clone XMOW-nx and iOS template repo
+        run: |
+          git clone --depth 1 https://github.com/ramonDias07/XMOW-nx.git deps/XMOW-nx
+          git clone --depth 1 "https://github.com/${{ github.event.inputs.ios_template_repo }}.git" deps/ios-template
+
+      - name: Stage 1 — Inspect repos & dump configs/patches
+        if: ${{ github.event.inputs.stage == 'stage1_probe_codegen' }}
+        run: |
+          mkdir -p probe_out/xmow_codegen probe_out/xmow_patches probe_out/ios_template
+
+          echo "=== XMOW-nx tree ===" > probe_out/trees.txt
+          find deps/XMOW-nx -maxdepth 3 -not -path '*/.git/*' | sort >> probe_out/trees.txt
+          echo "" >> probe_out/trees.txt
+          echo "=== iOS template tree ===" >> probe_out/trees.txt
+          find deps/ios-template -maxdepth 3 -not -path '*/.git/*' | sort >> probe_out/trees.txt
+
+          # Копируем конфиги codegen и патчи XMOW-nx для адаптации под iOS
+          cp -R deps/XMOW-nx/app/codegen/* probe_out/xmow_codegen/ 2>/dev/null || true
+          cp -R deps/XMOW-nx/patches/* probe_out/xmow_patches/ 2>/dev/null || true
+          cp deps/XMOW-nx/docs/build.md probe_out/xmow_build.md 2>/dev/null || true
+
+          # Копируем README, рецепты сборки и структуру iOS-шаблона
+          cp deps/ios-template/README.md probe_out/ios_template/ 2>/dev/null || true
+          cp deps/ios-template/stage.py probe_out/ios_template/ 2>/dev/null || true
+          cp deps/ios-template/disc-manifest.json probe_out/ios_template/ 2>/dev/null || true
+          cp -R deps/ios-template/ios-app/CMakeLists.txt probe_out/ios_template/ios_app_CMakeLists.txt 2>/dev/null || true
+          cp -R deps/ios-template/metal-driver/build-ios.sh probe_out/ios_template/metal_build_ios.sh 2>/dev/null || true
+          find deps/ios-template -name "*.toml" -maxdepth 3 -exec cp {} probe_out/ios_template/ \; 2>/dev/null || true
+
+      - name: Locate default.xex in repo (or fallback to URL)
+        env:
+          INPUT_URL: ${{ github.event.inputs.xex_url }}
+          SECRET_URL: ${{ secrets.XEX_URL }}
+        run: |
+          mkdir -p local_game probe_out
+          FOUND_XEX=$(find . -maxdepth 3 -iname "default.xex" -not -path "./deps/*" -not -path "./local_game/*" | head -n 1)
+
+          if [ -n "$FOUND_XEX" ]; then
+            echo "[OK] Найден default.xex в репе: $FOUND_XEX"
+            cp "$FOUND_XEX" local_game/default.xex
+          else
+            URL="${INPUT_URL:-$SECRET_URL}"
+            if [ -z "$URL" ]; then
+              echo "WARNING: default.xex не найден в репе и XEX_URL не задан — тест codegen будет пропущен."
+              exit 0
+            fi
+            echo "Скачиваем default.xex по ссылке..."
+            curl -fSL "$URL" -o local_game/default.xex
+          fi
+
+          shasum -a 256 local_game/default.xex | tee probe_out/xex_sha256.txt
+          ls -lh local_game/default.xex
+          xxd -l 4 local_game/default.xex | tee -a probe_out/xex_sha256.txt
+
+      - name: Fetch ReXGlue macOS ARM64 release & test codegen
+        if: ${{ github.event.inputs.stage == 'stage1_probe_codegen' }}
+        run: |
+          if [ ! -f local_game/default.xex ]; then
+            echo "default.xex отсутствует — тест codegen пропущен."
+            exit 0
+          fi
+
+          mkdir -p deps/rexglue-bin probe_codegen_tmp
+          VER="${{ github.event.inputs.rexglue_version }}"
+          echo "Ищем релиз ReXGlue ${VER}..."
+          ASSET_URL=$(curl -s "https://api.github.com/repos/rexglue/rexglue-sdk/releases/tags/${VER}" \
+            | python3 -c "import sys,json; data=json.load(sys.stdin); assets=data.get('assets',[]); print(next((a['browser_download_url'] for a in assets if 'mac' in a['name'].lower() or 'darwin' in a['name'].lower()), ''))")
+
+          echo "Found asset: $ASSET_URL" | tee probe_out/rexglue_asset.txt
+          if [ -z "$ASSET_URL" ]; then
+            echo "Готовый macOS-архив для ${VER} не найден, проверь список ассетов в релизе." | tee -a probe_out/rexglue_asset.txt
+            exit 0
+          fi
+
+          curl -fSL "$ASSET_URL" -o deps/rexglue-mac.archive
+          file deps/rexglue-mac.archive | tee -a probe_out/rexglue_asset.txt
+          tar -xf deps/rexglue-mac.archive -C deps/rexglue-bin 2>/dev/null || unzip -q deps/rexglue-mac.archive -d deps/rexglue-bin
+
+          REXGLUE_BIN=$(find deps/rexglue-bin -type f -name "rexglue" -perm +111 | head -n 1)
+          echo "Binary: $REXGLUE_BIN" | tee -a probe_out/rexglue_asset.txt
+          chmod +x "$REXGLUE_BIN"
+          "$REXGLUE_BIN" --help > probe_out/rexglue_help.txt 2>&1 || true
+          export REXGLUE_BIN
+
+          # Подбираем основной .toml из XMOW-nx/app/codegen и подменяем путь к нашему default.xex во временной копии
+          python3 - << 'PYEOF'
+          import glob, os, re, subprocess
+
+          codegen_dir = os.path.abspath("deps/XMOW-nx/app/codegen")
+          xex_abs = os.path.abspath("local_game/default.xex")
+          out_dir = os.path.abspath("probe_codegen_tmp/generated")
+          os.makedirs(out_dir, exist_ok=True)
+
+          tomls = sorted(glob.glob(os.path.join(codegen_dir, "*.toml")))
+          log_lines = [f"Found TOML files: {tomls}"]
+
+          main_toml = None
+          for t in tomls:
+              txt = open(t, "r", encoding="utf-8", errors="replace").read()
+              if "file_path" in txt:
+                  main_toml = t
+                  break
+          if not main_toml and tomls:
+              main_toml = tomls[0]
+
+          if main_toml:
+              txt = open(main_toml, "r", encoding="utf-8", errors="replace").read()
+              patched = re.sub(r'(file_path\s*=\s*)"[^"]*"', lambda m: f'{m.group(1)}"{xex_abs}"', txt)
+              patched = re.sub(r'(out_directory_path\s*=\s*)"[^"]*"', lambda m: f'{m.group(1)}"{out_dir}"', patched)
+              patched_path = os.path.join(codegen_dir, "_probe_ios.toml")
+              with open(patched_path, "w", encoding="utf-8") as f:
+                  f.write(patched)
+              log_lines.append(f"Using patched manifest: {patched_path} (from {os.path.basename(main_toml)})")
+
+              rexglue_bin = os.environ["REXGLUE_BIN"]
+              res = subprocess.run([rexglue_bin, "codegen", patched_path], capture_output=True, text=True)
+              log_lines.append(f"Return code: {res.returncode}")
+              log_lines.append("--- STDOUT ---")
+              log_lines.append(res.stdout)
+              log_lines.append("--- STDERR ---")
+              log_lines.append(res.stderr)
+
+              gen_files = glob.glob(os.path.join(out_dir, "*"))
+              log_lines.append(f"Generated files count: {len(gen_files)}")
+          else:
+              log_lines.append("No TOML manifests found in deps/XMOW-nx/app/codegen")
+
+          with open("probe_out/codegen_test.log", "w", encoding="utf-8") as f:
+              f.write("\n".join(log_lines))
+          print("\n".join(log_lines[-40:]))
+          PYEOF
+
+      - name: Upload Stage 1 probe artifacts (configs & logs only)
+        if: ${{ github.event.inputs.stage == 'stage1_probe_codegen' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmow-stage1-probe
+          path: probe_out/
+          retention-days: 3
+
+      - name: Stage 2 placeholder
+        if: ${{ github.event.inputs.stage == 'stage2_build_ipa' }}
+        run: |
+          echo "После анализа xmow-stage1-probe сюда вставим точный пайплайн сборки ReXGlue + XeniOS Metal + ios-app -> XMOW.ipa"
+          exit 1
