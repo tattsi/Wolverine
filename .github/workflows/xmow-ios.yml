@@ -261,6 +261,14 @@ jobs:
           app_cm = app_cm.replace("nfsmw_remoteio", "xmow_remoteio")
           app_cm = app_cm.replace("nfsmw_icon_info", "xmow_icon_info")
           app_cm = re.sub(r'\bnfsmw\b', 'xmow', app_cm)
+          # LiveContainer fix: @loader_path/Frameworks первым (в LiveContainer @executable_path указывает на сам LiveContainer)
+          # плюс -Wl,-headerpad_max_install_names, чтобы патчер LiveContainer (MH_EXECUTE -> MH_DYLIB) не упёрся в лимит заголовка
+          app_cm = app_cm.replace(
+              'INSTALL_RPATH "@executable_path/Frameworks"',
+              'INSTALL_RPATH "@loader_path/Frameworks;@executable_path/Frameworks"'
+          )
+          app_cm += "\ntarget_link_options(xmow PRIVATE \"-Wl,-headerpad_max_install_names\")\n"
+          app_cm += "target_link_options(xmow_remoteio PRIVATE \"-Wl,-headerpad_max_install_names\")\n"
           with open("work/ios-app/CMakeLists.txt", "w", encoding="utf-8") as f:
               f.write(app_cm)
 
@@ -271,8 +279,10 @@ jobs:
           with open("work/ios-app/Info.plist.in", "w", encoding="utf-8") as f:
               f.write(plist)
 
-          # 7. Адаптируем work/ios-app/main.mm (автопоиск любого .iso или распакованной папки game_root/ в Documents)
+          # 7. Адаптируем work/ios-app/main.mm (LiveContainer dladdr Frameworks + автопоиск game_root/.iso + ранний boot_debug.log)
           main_mm = open("work/ios-app/main.mm", encoding="utf-8").read()
+          main_mm = main_mm.replace('#import <Foundation/Foundation.h>',
+                                    '#import <Foundation/Foundation.h>\n#include <dlfcn.h>\n#include <fstream>')
           main_mm = main_mm.replace('#include "nfsmw_init.h"', '#include "xmow_init.h"')
           main_mm = main_mm.replace('class NfsmwApp', 'class XmowApp')
           main_mm = main_mm.replace('NfsmwApp()', 'XmowApp()')
@@ -280,6 +290,46 @@ jobs:
           main_mm = main_mm.replace('TitleApp("nfsmw", kPPCImageConfig)', 'TitleApp("xmow", kPPCImageConfig)')
           main_mm = main_mm.replace('std::getenv("NFSMW_GPU")', 'std::getenv("XMOW_GPU")')
           main_mm = main_mm.replace('NFS Most Wanted', 'Wolverine')
+
+          # В LiveContainer privateFrameworksPath ищем сначала через dladdr() самого образа xmow, затем NSBundle
+          old_metal_lookup = (
+              '  NSString* metal = [NSBundle.mainBundle.privateFrameworksPath\n'
+              '      stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"];'
+          )
+          new_metal_lookup = (
+              '  NSString* fwDir = ResolveFrameworksDir();\n'
+              '  NSString* metal = [fwDir stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"];'
+          )
+          assert old_metal_lookup in main_mm, "Failed to locate metal lookup in main.mm"
+          main_mm = main_mm.replace(old_metal_lookup, new_metal_lookup, 1)
+
+          # Объявляем ResolveFrameworksDir() перед AppendGraphicsDriver
+          fw_helper = "\n".join([
+              'NSString* ResolveFrameworksDir() {',
+              '  Dl_info info{};',
+              '  if (dladdr(reinterpret_cast<const void*>(&ResolveFrameworksDir), &info) && info.dli_fname) {',
+              '    NSString* selfPath = [NSString stringWithUTF8String:info.dli_fname];',
+              '    NSString* candidate = [[selfPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Frameworks"];',
+              '    if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {',
+              '      return candidate;',
+              '    }',
+              '  }',
+              '  return NSBundle.mainBundle.privateFrameworksPath ?: @"";',
+              '}',
+              '',
+              'void AppendBootLog(const std::string& docsRoot, const std::string& msg) {',
+              '  NSString* logsDir = [[NSString stringWithUTF8String:docsRoot.c_str()] stringByAppendingPathComponent:@"logs"];',
+              '  [NSFileManager.defaultManager createDirectoryAtPath:logsDir withIntermediateDirectories:YES attributes:nil error:nil];',
+              '  std::ofstream out(docsRoot + "/logs/boot_debug.log", std::ios::app);',
+              '  if (out) {',
+              '    out << msg << "\n";',
+              '    out.flush();',
+              '  }',
+              '}',
+              '',
+          ])
+          assert 'void AppendGraphicsDriver(' in main_mm, "Failed to locate AppendGraphicsDriver in main.mm"
+          main_mm = main_mm.replace('void AppendGraphicsDriver(', fw_helper + 'void AppendGraphicsDriver(', 1)
 
           helper_code = "\n".join([
               '',
@@ -331,6 +381,33 @@ jobs:
               '"--title.game_root=" + root + "/NFS - Most Wanted.iso"',
               '"--title.game_root=" + ResolveGameRoot(root)'
           )
+          # Ранний лог старта в Documents/logs/boot_debug.log (помогает мгновенно отловить любой сбой в LiveContainer)
+          old_init_line = '    if (game.Init(rex::CLIArgList::Parse(settings))) {'
+          new_init_line = "\n".join([
+              '    {',
+              '      Dl_info selfInfo{};',
+              '      dladdr(reinterpret_cast<const void*>(&ResolveFrameworksDir), &selfInfo);',
+              '      AppendBootLog(root, "=== Wolverine boot ===");',
+              '      AppendBootLog(root, std::string("self_image=") + (selfInfo.dli_fname ? selfInfo.dli_fname : "(null)"));',
+              '      AppendBootLog(root, std::string("frameworks=") + ResolveFrameworksDir().UTF8String);',
+              '      AppendBootLog(root, std::string("game_root=") + ResolveGameRoot(root));',
+              '    }',
+              '    const bool initOk = game.Init(rex::CLIArgList::Parse(settings));',
+              '    AppendBootLog(root, initOk ? "game.Init=OK" : "game.Init=FAIL");',
+              '    if (initOk) {',
+          ])
+          assert old_init_line in main_mm, "Failed to locate game.Init line in main.mm"
+          main_mm = main_mm.replace(old_init_line, new_init_line, 1)
+
+          old_launch_line = '      if (game.LaunchTitle()) {'
+          new_launch_line = "\n".join([
+              '      const bool launchOk = game.LaunchTitle();',
+              '      AppendBootLog(root, launchOk ? "game.LaunchTitle=OK" : "game.LaunchTitle=FAIL");',
+              '      if (launchOk) {',
+          ])
+          assert old_launch_line in main_mm, "Failed to locate game.LaunchTitle line in main.mm"
+          main_mm = main_mm.replace(old_launch_line, new_launch_line, 1)
+
           with open("work/ios-app/main.mm", "w", encoding="utf-8") as f:
               f.write(main_mm)
 
@@ -363,6 +440,10 @@ jobs:
               "python3 $D/recompile.py $XB $D/shim $OBJ | tail -3",
               "python3 $D/recompile.py $XB $D/shim $OBJ"
           )
+          md_sh_new = md_sh_new.replace(
+              "-install_name @rpath/librexgpu-xenos-metal.dylib",
+              "-install_name @rpath/librexgpu-xenos-metal.dylib -Wl,-rpath,@loader_path -Wl,-headerpad_max_install_names"
+          )
           assert md_sh_new != md_sh, "Failed to patch work/metal-driver/build-ios.sh!"
           with open(md_sh_path, "w", encoding="utf-8") as f:
               f.write(md_sh_new)
@@ -384,7 +465,7 @@ jobs:
             work/local/rexglue-source/out/ios-arm64
             work/local/rexglue-source/include
             work/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-ios-arm64-xmow-v4-${{ hashFiles('deps/ios-template/runtime-patches/*.patch') }}
+          key: rexglue-0131-ios-arm64-xmow-v5-lc-${{ hashFiles('deps/ios-template/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build ReXGlue 0.13.1 iOS runtime
         if: ${{ steps.cache-rexglue-ios.outputs.cache-hit != 'true' }}
@@ -400,9 +481,13 @@ jobs:
             git -C work/local/rexglue-source apply "$PWD/$patch"
           done
 
-          # Патч XMA2 из XMOW-nx (не перетираем guest output_buffer_read_offset)
+          # Патчи ReXGlue 0.13.1: XMA2 + LiveContainer (dladdr fallback для dlopen и RTLD_MAIN_ONLY -> RTLD_DEFAULT)
           python3 - << 'PYEOF'
-          import os
+          import os, re
+
+          lc_log = []
+
+          # 1. Патч XMA2 из XMOW-nx (не перетираем guest output_buffer_read_offset)
           xma_path = "work/local/rexglue-source/src/kernel/xma/context.cpp"
           if os.path.isfile(xma_path):
               txt = open(xma_path, encoding="utf-8", errors="ignore").read()
@@ -410,7 +495,75 @@ jobs:
               if target in txt:
                   with open(xma_path, "w", encoding="utf-8") as f:
                       f.write(txt.replace(target, "// XMOW fix: guest owns output_buffer_read_offset", 1))
-                  print(f"[OK] Patched XMA2 in {xma_path}")
+                  lc_log.append(f"[OK] Patched XMA2 in {xma_path}")
+
+          # 2. LiveContainer fix: в dynlib_posix.cpp если dlopen(path, flags) не нашёл dylib (например, путь вёлся от LiveContainer.app),
+          #    пробуем открыть ту же библиотеку рядом с librexbase.dylib через dladdr() (= xmow.app/Frameworks/)
+          dynlib_path = "work/local/rexglue-source/src/base/dynlib_posix.cpp"
+          if os.path.isfile(dynlib_path):
+              txt = open(dynlib_path, encoding="utf-8", errors="replace").read()
+              m_inc = re.search(r'^#include\s+<dlfcn\.h>.*$', txt, flags=re.M)
+              if m_inc and "RexLiveContainerDlopen" not in txt:
+                  before = txt[:m_inc.end()]
+                  after = txt[m_inc.end():]
+                  dlopen_pat = re.compile(r'(?<![A-Za-z0-9_"])(?:::)?dlopen\s*\(')
+                  new_after, count = dlopen_pat.subn("RexLiveContainerDlopen(", after)
+                  if count > 0:
+                      helper = "\n".join([
+                          "",
+                          "#include <cstring>",
+                          "#include <string>",
+                          "namespace {",
+                          "[[maybe_unused]] void* RexLiveContainerDlopen(const char* path, int flags) {",
+                          "  void* h = ::dlopen(path, flags);",
+                          "  if (h || !path || !*path) {",
+                          "    return h;",
+                          "  }",
+                          "  Dl_info info{};",
+                          "  if (::dladdr(reinterpret_cast<const void*>(&RexLiveContainerDlopen), &info) && info.dli_fname) {",
+                          "    const char* self_slash = std::strrchr(info.dli_fname, '/');",
+                          "    if (self_slash) {",
+                          "      const char* base_name = std::strrchr(path, '/');",
+                          "      base_name = base_name ? (base_name + 1) : path;",
+                          "      std::string candidate(info.dli_fname, static_cast<size_t>(self_slash - info.dli_fname + 1));",
+                          "      candidate += base_name;",
+                          "      h = ::dlopen(candidate.c_str(), flags);",
+                          "    }",
+                          "  }",
+                          "  return h;",
+                          "}",
+                          "}  // namespace",
+                          "",
+                      ])
+                      with open(dynlib_path, "w", encoding="utf-8") as f:
+                          f.write(before + helper + new_after)
+                      lc_log.append(f"[OK] Patched {count} dlopen() call(s) in {dynlib_path} with dladdr() fallback")
+                  else:
+                      lc_log.append(f"[INFO] No dlopen() calls found after <dlfcn.h> in {dynlib_path}")
+              else:
+                  lc_log.append(f"[INFO] <dlfcn.h> anchor not found or already patched in {dynlib_path}")
+
+          # 3. LiveContainer fix: RTLD_MAIN_ONLY ищет символы только в процессе LiveContainer, а не в гостевом xmow.
+          #    Заменяем на RTLD_DEFAULT, чтобы rex_host_gpu_paused и хостовые хуки находились всегда.
+          rtld_count = 0
+          for dp, _, fns in os.walk("work/local/rexglue-source/src"):
+              for fn in fns:
+                  if not fn.endswith((".cpp", ".cc", ".mm", ".h", ".hpp")):
+                      continue
+                  p = os.path.join(dp, fn)
+                  t = open(p, encoding="utf-8", errors="ignore").read()
+                  if "RTLD_MAIN_ONLY" in t:
+                      with open(p, "w", encoding="utf-8") as f:
+                          f.write(t.replace("RTLD_MAIN_ONLY", "RTLD_DEFAULT"))
+                      rtld_count += 1
+                      lc_log.append(f"[OK] Replaced RTLD_MAIN_ONLY -> RTLD_DEFAULT in {p}")
+          if rtld_count == 0:
+              lc_log.append("[INFO] No RTLD_MAIN_ONLY occurrences found in rexglue-source/src")
+
+          out = "\n".join(lc_log)
+          print(out)
+          with open("build_logs/livecontainer_patch.log", "w", encoding="utf-8") as f:
+              f.write(out + "\n")
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -426,6 +579,7 @@ jobs:
             -DREXGLUE_ENABLE_TRACY=OFF \
             -DIconv_IS_BUILT_IN=OFF \
             -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path" \
             -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
             2>&1 | tee build_logs/rexglue_cmake.log
 
@@ -449,7 +603,7 @@ jobs:
             work/local/rexglue-source/out/ios-arm64
             work/local/rexglue-source/include
             work/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-ios-arm64-xmow-v4-${{ hashFiles('deps/ios-template/runtime-patches/*.patch') }}
+          key: rexglue-0131-ios-arm64-xmow-v5-lc-${{ hashFiles('deps/ios-template/runtime-patches/*.patch') }}
 
       - name: Restore cached XeniOS Metal driver
         if: ${{ github.event.inputs.gpu_backend == 'metal_and_vulkan' }}
@@ -716,6 +870,77 @@ jobs:
           cp -R "$APP_BUNDLE" dist/Payload/xmow.app
           cp work/ios-app/App.entitlements dist/Wolverine.entitlements
 
+          touch build_logs/livecontainer_patch.log
+          echo "=== Fixing Mach-O RPATH & install_names for LiveContainer + native iOS ==="
+          python3 - << 'PYEOF' 2>&1 | tee build_logs/macho_rpath_audit.log
+          import glob, os, subprocess
+
+          app_bin = "dist/Payload/xmow.app/xmow"
+          fw_dir = "dist/Payload/xmow.app/Frameworks"
+          dylibs = sorted(glob.glob(os.path.join(fw_dir, "*.dylib")))
+
+          def get_rpaths(path):
+              out = subprocess.check_output(["otool", "-l", path], text=True)
+              rpaths = []
+              lines = out.splitlines()
+              for i, line in enumerate(lines):
+                  if "cmd LC_RPATH" in line:
+                      for j in range(i + 1, min(i + 6, len(lines))):
+                          s = lines[j].strip()
+                          if s.startswith("path "):
+                              rpaths.append(s.split(" ", 1)[1].split(" (offset")[0].strip())
+                              break
+              return rpaths
+
+          def get_deps(path):
+              out = subprocess.check_output(["otool", "-L", path], text=True)
+              deps = []
+              for line in out.splitlines()[1:]:
+                  s = line.strip()
+                  if s:
+                      deps.append(s.split(" (compatibility")[0].strip())
+              return deps
+
+          def run_int(args):
+              subprocess.run(["install_name_tool"] + args, check=True)
+
+          # 1. Фиксим главный бинарник xmow
+          rpaths = get_rpaths(app_bin)
+          if "@loader_path/Frameworks" not in rpaths:
+              run_int(["-add_rpath", "@loader_path/Frameworks", app_bin])
+          for dep in get_deps(app_bin):
+              if dep.startswith("@executable_path/Frameworks/"):
+                  bn = os.path.basename(dep)
+                  run_int(["-change", dep, f"@rpath/{bn}", app_bin])
+
+          # 2. Фиксим все 18 .dylib (включая закэшированный librexgpu-xenos-metal.dylib)
+          for dl in dylibs:
+              bn = os.path.basename(dl)
+              os.chmod(dl, 0o755)
+              run_int(["-id", f"@rpath/{bn}", dl])
+              drp = get_rpaths(dl)
+              if "@loader_path" not in drp:
+                  run_int(["-add_rpath", "@loader_path", dl])
+              for rp in drp:
+                  if rp == "@executable_path/Frameworks":
+                      run_int(["-delete_rpath", rp, dl])
+              for dep in get_deps(dl):
+                  if dep.startswith("@executable_path/Frameworks/"):
+                      dbn = os.path.basename(dep)
+                      run_int(["-change", dep, f"@rpath/{dbn}", dl])
+
+          # 3. Печатаем итоговый аудит
+          print("=== xmow LC_RPATH ===", get_rpaths(app_bin))
+          print("=== xmow otool -L ===")
+          for d in get_deps(app_bin):
+              if not d.startswith("/System/") and not d.startswith("/usr/lib/"):
+                  print(" ", d)
+          for dl in dylibs:
+              bn = os.path.basename(dl)
+              non_sys = [d for d in get_deps(dl) if not d.startswith("/System/") and not d.startswith("/usr/lib/")]
+              print(f"=== {bn} rpaths={get_rpaths(dl)} deps={non_sys} ===")
+          PYEOF
+
           echo "=== Bundled Frameworks ==="
           ls -lh dist/Payload/xmow.app/Frameworks/
 
@@ -734,6 +959,8 @@ jobs:
             dist/Wolverine.entitlements
             build_logs/codegen.log
             build_logs/ios_app_patch_audit.log
+            build_logs/macho_rpath_audit.log
+            build_logs/livecontainer_patch.log
           retention-days: 7
 
       - name: Upload diagnostic logs on failure
