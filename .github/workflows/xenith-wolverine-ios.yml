@@ -58,39 +58,97 @@ jobs:
           cmake --version
           ninja --version
 
-      - name: Clone Xenith (sparse core) & WolverineiOS
+      - name: Clone Xenith (sparse core + all needed headers) & WolverineiOS
         run: |
           set -euo pipefail
           mkdir -p workspace
 
-          # 1. Sparse-клон Xenith без тяжёлых emulators/ и apps/ (экономит десятки гигабайт и минуты)
+          # 1. Sparse-клон Xenith без тяжёлых исходников/бинарников emulators/ и apps/, но со всеми нужными хедерами
           git clone --depth 1 --filter=blob:none --sparse https://github.com/ibuhs/Xenith.git workspace/xenith
-          git -C workspace/xenith sparse-checkout set --cone ios-app game-host metal-driver tools third-party switch
 
-          # Автоматически дотягиваем любые соседние папки, на которые ссылаются #include "../<dir>/" в ios-app
           python3 - << 'PYEOF'
-          import os, re, subprocess
+          import os, posixpath, re, subprocess
+
           x_dir = "workspace/xenith"
-          top_dirs = set(
-              subprocess.check_output(["git", "-C", x_dir, "ls-tree", "-d", "--name-only", "HEAD"], text=True).splitlines()
-          )
-          skip = {"emulators", "apps", "ios-app", "game-host", "metal-driver", "tools", "third-party", "switch"}
-          needed = set()
-          for sub in ("ios-app", "game-host"):
-              root = os.path.join(x_dir, sub)
-              if not os.path.isdir(root):
-                  continue
-              for dp, _, fns in os.walk(root):
+          core_dirs = ["ios-app", "game-host", "metal-driver", "tools", "third-party", "switch"]
+          header_exts = (".h", ".hpp", ".hh", ".hxx", ".inc", ".def", ".json", ".cmake", ".plist", ".xcconfig", ".modulemap")
+          scan_exts = (".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".m", ".mm", ".txt", ".cmake")
+
+          # Читаем дерево файлов без скачивания blob-ов (без -l!)
+          all_files = subprocess.check_output(
+              ["git", "-C", x_dir, "ls-tree", "-r", "--name-only", "HEAD"], text=True
+          ).splitlines()
+          all_files_set = set(all_files)
+
+          def esc(p):
+              for ch in ("\\", "*", "?", "[", "]"):
+                  p = p.replace(ch, "\\" + ch)
+              return "/" + p
+
+          patterns = []
+          # Корневые файлы репозитория
+          for f in all_files:
+              if "/" not in f:
+                  patterns.append(esc(f))
+          # Базовые папки целиком
+          for d in core_dirs:
+              patterns.append(f"/{d}/")
+          # Все верхнеуровневые хедеры и конфиги из остальных папок (включая emulators/XenithEmulatorPart.h, apps/*.h и т.д.)
+          core_prefixes = tuple(d + "/" for d in core_dirs)
+          extra_files = set()
+          for f in all_files:
+              if "/" in f and not f.startswith(core_prefixes):
+                  if f.count("/") <= 2 and f.lower().endswith(header_exts):
+                      extra_files.add(f)
+
+          def apply_sparse():
+              full_pats = sorted(set(patterns) | {esc(f) for f in extra_files})
+              subprocess.run(
+                  ["git", "-C", x_dir, "sparse-checkout", "set", "--no-cone", "--stdin"],
+                  input="\n".join(full_pats) + "\n",
+                  text=True,
+                  check=True,
+              )
+
+          apply_sparse()
+
+          # Рекурсивно дотягиваем любые файлы из #include/#import "..." и CMakeLists.txt, которых ещё нет на диске
+          inc_re = re.compile(r'(?:#include|#import)\s*"([^"]+)"')
+          rel_re = re.compile(r'\.\./([A-Za-z0-9_./-]+)')
+          scanned = set()
+          for _ in range(10):
+              newly_needed = set()
+              for dp, dn, fns in os.walk(x_dir):
+                  if ".git" in dn:
+                      dn.remove(".git")
                   for fn in fns:
-                      if fn.endswith((".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm", ".txt")):
-                          txt = open(os.path.join(dp, fn), encoding="utf-8", errors="ignore").read()
-                          for m in re.finditer(r'(?:#include|#import)\s*"\.\./([A-Za-z0-9_.-]+)/', txt):
-                              d = m.group(1)
-                              if d in top_dirs and d not in skip:
-                                  needed.add(d)
-          if needed:
-              print("[SPARSE] Auto-adding referenced Xenith dirs:", sorted(needed))
-              subprocess.run(["git", "-C", x_dir, "sparse-checkout", "add"] + sorted(needed), check=True)
+                      if not fn.lower().endswith(scan_exts):
+                          continue
+                      full = os.path.join(dp, fn)
+                      rel_file = os.path.relpath(full, x_dir).replace(os.sep, "/")
+                      if rel_file in scanned:
+                          continue
+                      scanned.add(rel_file)
+                      rel_dir = posixpath.dirname(rel_file)
+                      txt = open(full, encoding="utf-8", errors="ignore").read()
+                      for m in inc_re.finditer(txt):
+                          cand = posixpath.normpath(posixpath.join(rel_dir, m.group(1)))
+                          if cand in all_files_set and not os.path.exists(os.path.join(x_dir, cand)):
+                              newly_needed.add(cand)
+                      if fn == "CMakeLists.txt" or fn.endswith(".cmake"):
+                          for m in rel_re.finditer(txt):
+                              cand = posixpath.normpath(posixpath.join(rel_dir, "../" + m.group(1)))
+                              if cand in all_files_set and not os.path.exists(os.path.join(x_dir, cand)):
+                                  newly_needed.add(cand)
+              if not newly_needed:
+                  break
+              print("[SPARSE] Auto-fetching referenced files:", sorted(newly_needed))
+              extra_files.update(newly_needed)
+              apply_sparse()
+
+          print(f"[SPARSE] Extra non-core files checked out: {len(extra_files)}")
+          for f in sorted(extra_files)[:30]:
+              print("  +", f)
           PYEOF
 
           # 2. Официальный порт Росомахи в соседнюю папку с точным id из games.json: x-men-origins-wolverine
@@ -106,7 +164,9 @@ jobs:
           fi
           mkdir -p workspace/x-men-origins-wolverine/local/input
           cp "$FOUND_XEX" workspace/x-men-origins-wolverine/local/input/default.xex
-          shasum -a 256 workspace/x-men-origins-wolverine/local/input/default.xex | tee build_logs/xex_sha256.txt
+          XEX_SHA256=$(shasum -a 256 workspace/x-men-origins-wolverine/local/input/default.xex | awk '{print $1}')
+          echo "$XEX_SHA256  workspace/x-men-origins-wolverine/local/input/default.xex" | tee build_logs/xex_sha256.txt
+          echo "XEX_SHA256=$XEX_SHA256" >> "$GITHUB_ENV"
 
       - name: Download ReXGlue 0.13.1 macOS SDK
         run: |
@@ -517,7 +577,15 @@ jobs:
           path: workspace/xenith/local/xenios-gpu/ios
           key: xenith-metal-driver-ios26-v1-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
+      - name: Restore cached WolverineiOS object files
+        id: cache-wolverine-obj
+        uses: actions/cache/restore@v4
+        with:
+          path: workspace/x-men-origins-wolverine/local/build-ios
+          key: wolverine-obj-v1-${{ github.event.inputs.recomp_opt }}-${{ env.XEX_SHA256 }}-${{ hashFiles('workspace/x-men-origins-wolverine/wolverine_manifest.toml', 'workspace/x-men-origins-wolverine/ios-app/**', 'workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+
       - name: Build WolverineiOS object files (needed by Xenith prepare.py)
+        if: ${{ steps.cache-wolverine-obj.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
           W_DIR="$PWD/workspace/x-men-origins-wolverine"
@@ -546,6 +614,14 @@ jobs:
           cmake --build "$W_DIR/local/build-ios" --parallel "$JOBS" \
             2>&1 | tee build_logs/wolverine_build.log
           df -h
+
+      - name: Save WolverineiOS object files cache
+        if: ${{ steps.cache-wolverine-obj.outputs.cache-hit != 'true' && success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: workspace/x-men-origins-wolverine/local/build-ios
+          key: wolverine-obj-v1-${{ github.event.inputs.recomp_opt }}-${{ env.XEX_SHA256 }}-${{ hashFiles('workspace/x-men-origins-wolverine/wolverine_manifest.toml', 'workspace/x-men-origins-wolverine/ios-app/**', 'workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
       - name: Stage & build Xenith iOS app (with Wolverine inside)
         run: |
@@ -577,22 +653,35 @@ jobs:
       - name: Package unsigned Xenith-Wolverine-iOS.ipa (with LiveContainer RPATH fix & Vulkan strip)
         run: |
           set -euo pipefail
-          APP_BUNDLE=$(find workspace/xenith/local/build-ios -maxdepth 2 -type d -name "xenith.app" -print -quit)
+          APP_BUNDLE=$(find workspace/xenith/local/build-ios -maxdepth 4 -type d -iname "xenith.app" -print -quit)
           if [ -z "$APP_BUNDLE" ]; then
             echo "::error::xenith.app не найден!"
-            find workspace/xenith/local/build-ios -maxdepth 2
+            find workspace/xenith/local/build-ios -maxdepth 4
             exit 1
           fi
 
           mkdir -p dist/Payload
           cp -R "$APP_BUNDLE" dist/Payload/xenith.app
-          cp workspace/x-men-origins-wolverine/ios-app/App.entitlements dist/Xenith.entitlements
+          ENT_SRC=$(find workspace/x-men-origins-wolverine/ios-app workspace/xenith/ios-app -maxdepth 2 -name "*.entitlements" -print -quit || true)
+          if [ -n "$ENT_SRC" ]; then
+            cp "$ENT_SRC" dist/Xenith.entitlements
+          else
+            touch dist/Xenith.entitlements
+          fi
 
           python3 - << 'PYEOF' 2>&1 | tee build_logs/macho_rpath_audit.log
-          import glob, os, subprocess
+          import glob, os, plistlib, subprocess
 
           app_root = "dist/Payload/xenith.app"
-          app_bin = os.path.join(app_root, "xenith")
+          exe_name = "xenith"
+          plist_path = os.path.join(app_root, "Info.plist")
+          if os.path.isfile(plist_path):
+              try:
+                  with open(plist_path, "rb") as pf:
+                      exe_name = plistlib.load(pf).get("CFBundleExecutable", "xenith")
+              except Exception:
+                  pass
+          app_bin = os.path.join(app_root, exe_name)
           fw_dir = os.path.join(app_root, "Frameworks")
           metal_dylib = os.path.join(fw_dir, "librexgpu-xenos-metal.dylib")
 
@@ -695,7 +784,7 @@ jobs:
                   run_int(["-id", f"@rpath/{bn}", dl], allow_warn=True)
               drp = get_rpaths(dl)
               if "@executable_path/Frameworks" in drp and "@loader_path" not in drp:
-                  run_int(["-rpath", "@executable_path/Frameworks", "@loader_path", dl])
+                  run_int(["-rpath", "@executable_path/Frameworks", "@loader_path", dl], allow_warn=True)
               else:
                   if "@executable_path/Frameworks" in drp:
                       run_int(["-delete_rpath", "@executable_path/Frameworks", dl])
