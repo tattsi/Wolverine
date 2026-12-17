@@ -175,7 +175,14 @@ jobs:
               assert os.path.isfile(os.path.join(gen_dir, req)), f"{req} missing!"
           audit.append(f"[OK] Generated {len(os.listdir(gen_dir))} files in {gen_dir}")
 
-          # 3. Ищем реальные определения DEFINE_REX_FUNC(sub_...) в сгенерированных .cpp (ReXGlue 0.13.1)
+          # 3. Проверяем xmow_pch.h (поддержку weak-переопределений) и ищем DEFINE_REX_FUNC в сгенерированных .cpp
+          pch_txt = open(os.path.join(gen_dir, "xmow_pch.h"), encoding="utf-8", errors="ignore").read()
+          pch_has_weak_imp = ("__imp__##name" in pch_txt) and ("weak" in pch_txt.lower())
+          audit.append(f"[INFO] xmow_pch.h weak+__imp__ check: {pch_has_weak_imp}")
+          for pl in pch_txt.splitlines():
+              if any(k in pl for k in ("DEFINE_REX_FUNC", "REX_WEAK", "__imp__##name", "weak")):
+                  audit.append(f"  pch: {pl.strip()}")
+
           has_spin_impl = False
           has_init_views = False
           for cpp in glob.glob(os.path.join(gen_dir, "*.cpp")):
@@ -199,12 +206,12 @@ jobs:
               '#include <cstring>',
               '',
           ]
-          if has_spin_impl:
+          if pch_has_weak_imp and has_spin_impl:
               gf_lines.extend([
                   '// Direct3D GPU spin callback (из XMOW-nx):',
                   '// пока возвращает 1 (ждёт GPU), отдаём ядро вместо пустого прожига 100% CPU.',
-                  'REX_EXTERN(__imp__sub_82B45838);',
-                  'REX_HOOK_RAW(sub_82B45838) {',
+                  'extern "C" void __imp__sub_82B45838(PPCContext& __restrict ctx, u8* base);',
+                  'extern "C" void sub_82B45838([[maybe_unused]] PPCContext& __restrict ctx, [[maybe_unused]] u8* base) {',
                   '  __imp__sub_82B45838(ctx, base);',
                   '  if (ctx.r3.u32 == 1) {',
                   '    sched_yield();',
@@ -212,16 +219,17 @@ jobs:
                   '}',
                   '',
               ])
+              audit.append("[OK] Enabled D3D GPU spin yield hook (sub_82B45838) in work/game_fixes.cpp")
           else:
-              audit.append("[WARN] sub_82B45838 not found in generated .cpp!")
+              audit.append(f"[WARN] Spin hook skipped (pch_has_weak_imp={pch_has_weak_imp}, has_spin_impl={has_spin_impl})")
 
-          if has_init_views and disable_occ:
+          if pch_has_weak_imp and has_init_views and disable_occ:
               gf_lines.extend([
                   '// UE3 FSceneRenderer::InitViews (из XMOW-nx xmow_perf_hooks.cpp):',
                   '// временно выставляем GIgnoreAllOcclusionQueries (0x835E8C08) = 1 на время InitViews,',
                   '// чтобы рендер-поток не вставал колом в ожидании hardware occlusion queries от GPU.',
-                  'REX_EXTERN(__imp__sub_82606A08);',
-                  'REX_HOOK_RAW(sub_82606A08) {',
+                  'extern "C" void __imp__sub_82606A08(PPCContext& __restrict ctx, u8* base);',
+                  'extern "C" void sub_82606A08([[maybe_unused]] PPCContext& __restrict ctx, [[maybe_unused]] u8* base) {',
                   '  constexpr uint32_t kGIgnoreAllOcclusionQueries = 0x835E8C08u;',
                   '  uint32_t prev_be = 0;',
                   '  std::memcpy(&prev_be, base + kGIgnoreAllOcclusionQueries, sizeof(prev_be));',
@@ -232,9 +240,9 @@ jobs:
                   '}',
                   '',
               ])
-              audit.append("[OK] Enabled UE3 GIgnoreAllOcclusionQueries hook in work/game_fixes.cpp")
+              audit.append("[OK] Enabled UE3 GIgnoreAllOcclusionQueries hook (sub_82606A08) in work/game_fixes.cpp")
           else:
-              audit.append(f"[INFO] UE3 occlusion hook skipped (has_init_views={has_init_views}, disable_occ={disable_occ})")
+              audit.append(f"[INFO] UE3 occlusion hook skipped (pch_has_weak_imp={pch_has_weak_imp}, has_init_views={has_init_views}, disable_occ={disable_occ})")
 
           with open("work/game_fixes.cpp", "w", encoding="utf-8") as f:
               f.write("\n".join(gf_lines))
@@ -322,8 +330,7 @@ jobs:
               '  [NSFileManager.defaultManager createDirectoryAtPath:logsDir withIntermediateDirectories:YES attributes:nil error:nil];',
               '  std::ofstream out(docsRoot + "/logs/boot_debug.log", std::ios::app);',
               '  if (out) {',
-              '    out << msg << "\n";',
-              '    out.flush();',
+              '    out << msg << std::endl;',
               '  }',
               '}',
               '',
@@ -389,10 +396,11 @@ jobs:
               '      dladdr(reinterpret_cast<const void*>(&ResolveFrameworksDir), &selfInfo);',
               '      AppendBootLog(root, "=== Wolverine boot ===");',
               '      AppendBootLog(root, std::string("self_image=") + (selfInfo.dli_fname ? selfInfo.dli_fname : "(null)"));',
-              '      AppendBootLog(root, std::string("frameworks=") + ResolveFrameworksDir().UTF8String);',
+              '      const char* fwStr = ResolveFrameworksDir().UTF8String;',
+              '      AppendBootLog(root, std::string("frameworks=") + (fwStr ? fwStr : "(null)"));',
               '      AppendBootLog(root, std::string("game_root=") + ResolveGameRoot(root));',
               '    }',
-              '    const bool initOk = game.Init(rex::CLIArgList::Parse(settings));',
+              '    const bool initOk = static_cast<bool>(game.Init(rex::CLIArgList::Parse(settings)));',
               '    AppendBootLog(root, initOk ? "game.Init=OK" : "game.Init=FAIL");',
               '    if (initOk) {',
           ])
@@ -401,7 +409,7 @@ jobs:
 
           old_launch_line = '      if (game.LaunchTitle()) {'
           new_launch_line = "\n".join([
-              '      const bool launchOk = game.LaunchTitle();',
+              '      const bool launchOk = static_cast<bool>(game.LaunchTitle());',
               '      AppendBootLog(root, launchOk ? "game.LaunchTitle=OK" : "game.LaunchTitle=FAIL");',
               '      if (launchOk) {',
           ])
@@ -456,7 +464,7 @@ jobs:
               f.write(out + "\n")
           PYEOF
 
-      # Оставляем ключ v4, чтобы мгновенно подхватить уже собранный и закэшированный ReXGlue 0.13.1 с прошлого прогона
+      # Ключ v5-lc уже собран и закэширован — подхватится мгновенно с LiveContainer-патчами
       - name: Restore cached ReXGlue 0.13.1 iOS runtime libraries
         id: cache-rexglue-ios
         uses: actions/cache/restore@v4
@@ -848,9 +856,9 @@ jobs:
 
           NCPU=$(sysctl -n hw.ncpu)
           if [ "${{ github.event.inputs.recomp_opt }}" = "O2" ]; then
-            JOBS=$(( NCPU > 3 ? 3 : NCPU ))
+            JOBS=$(( NCPU > 2 ? 2 : NCPU ))
           else
-            JOBS=$(( NCPU > 4 ? 4 : NCPU ))
+            JOBS=$(( NCPU > 3 ? 3 : NCPU ))
           fi
           echo "Building xmow.app with $JOBS parallel jobs..."
           cmake --build work/local/build-ios --parallel "$JOBS" \
@@ -892,39 +900,59 @@ jobs:
                               break
               return rpaths
 
-          def get_deps(path):
+          def get_deps(path, is_dylib=False):
               out = subprocess.check_output(["otool", "-L", path], text=True)
-              deps = []
+              entries = []
               for line in out.splitlines()[1:]:
                   s = line.strip()
                   if s:
-                      deps.append(s.split(" (compatibility")[0].strip())
-              return deps
+                      entries.append(s.split(" (compatibility")[0].strip())
+              if is_dylib and entries:
+                  return entries[0], entries[1:]
+              return None, entries
 
-          def run_int(args):
-              subprocess.run(["install_name_tool"] + args, check=True)
+          def run_int(args, allow_headerpad_warn=False):
+              res = subprocess.run(["install_name_tool"] + args, capture_output=True, text=True)
+              if res.returncode != 0:
+                  err = (res.stderr or res.stdout).strip()
+                  if allow_headerpad_warn and "do not fit" in err:
+                      print(f"[WARN] install_name_tool skipped (headerpad limit on cached binary): {args[-1]} -> {err}")
+                      return False
+                  raise SystemExit(f"install_name_tool failed ({args}): {err}")
+              return True
 
           # 1. Фиксим главный бинарник xmow
           rpaths = get_rpaths(app_bin)
           if "@loader_path/Frameworks" not in rpaths:
               run_int(["-add_rpath", "@loader_path/Frameworks", app_bin])
-          for dep in get_deps(app_bin):
+          _, app_deps = get_deps(app_bin, is_dylib=False)
+          for dep in app_deps:
               if dep.startswith("@executable_path/Frameworks/"):
                   bn = os.path.basename(dep)
                   run_int(["-change", dep, f"@rpath/{bn}", app_bin])
 
-          # 2. Фиксим все 18 .dylib (включая закэшированный librexgpu-xenos-metal.dylib)
+          # 2. Фиксим все .dylib (безопасно для закэшированного librexgpu-xenos-metal.dylib без -headerpad_max_install_names)
           for dl in dylibs:
               bn = os.path.basename(dl)
               os.chmod(dl, 0o755)
-              run_int(["-id", f"@rpath/{bn}", dl])
+              own_id, dl_deps = get_deps(dl, is_dylib=True)
+              target_id = f"@rpath/{bn}"
+              if own_id != target_id:
+                  run_int(["-id", target_id, dl], allow_headerpad_warn=True)
+
               drp = get_rpaths(dl)
-              if "@loader_path" not in drp:
-                  run_int(["-add_rpath", "@loader_path", dl])
-              for rp in drp:
-                  if rp == "@executable_path/Frameworks":
-                      run_int(["-delete_rpath", rp, dl])
-              for dep in get_deps(dl):
+              has_exec_rp = "@executable_path/Frameworks" in drp
+              has_loader_rp = "@loader_path" in drp
+              if has_exec_rp and not has_loader_rp:
+                  # Замена на месте (уменьшает длину команды — никогда не упирается в лимит заголовка)
+                  run_int(["-rpath", "@executable_path/Frameworks", "@loader_path", dl])
+              else:
+                  if has_exec_rp:
+                      run_int(["-delete_rpath", "@executable_path/Frameworks", dl])
+                  if not has_loader_rp:
+                      run_int(["-add_rpath", "@loader_path", dl], allow_headerpad_warn=True)
+
+              for dep in dl_deps:
                   if dep.startswith("@executable_path/Frameworks/"):
                       dbn = os.path.basename(dep)
                       run_int(["-change", dep, f"@rpath/{dbn}", dl])
@@ -932,13 +960,15 @@ jobs:
           # 3. Печатаем итоговый аудит
           print("=== xmow LC_RPATH ===", get_rpaths(app_bin))
           print("=== xmow otool -L ===")
-          for d in get_deps(app_bin):
+          _, app_deps_after = get_deps(app_bin, is_dylib=False)
+          for d in app_deps_after:
               if not d.startswith("/System/") and not d.startswith("/usr/lib/"):
                   print(" ", d)
           for dl in dylibs:
               bn = os.path.basename(dl)
-              non_sys = [d for d in get_deps(dl) if not d.startswith("/System/") and not d.startswith("/usr/lib/")]
-              print(f"=== {bn} rpaths={get_rpaths(dl)} deps={non_sys} ===")
+              own_id, dl_deps_after = get_deps(dl, is_dylib=True)
+              non_sys = [d for d in dl_deps_after if not d.startswith("/System/") and not d.startswith("/usr/lib/")]
+              print(f"=== {bn} id={own_id} rpaths={get_rpaths(dl)} deps={non_sys} ===")
           PYEOF
 
           echo "=== Bundled Frameworks ==="
