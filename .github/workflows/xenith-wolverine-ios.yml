@@ -187,6 +187,167 @@ jobs:
           echo "REXGLUE_BIN=$REXGLUE_BIN" >> "$GITHUB_ENV"
           echo "REXGLUE_SDK_ROOT=$REXGLUE_SDK_ROOT" >> "$GITHUB_ENV"
 
+          # Всегда отключаем глобальные operator new/delete в deps/rexglue-sdk (например, rexglue_host_alloc_stub.cpp),
+          # чтобы xenith и любые таргеты не подхватывали их даже при cache-hit сборки ReXGlue
+          python3 - << 'PYEOF'
+          import os, re
+
+          def disable_global_new_delete(src):
+              n = len(src)
+              in_code = [True] * n
+              i = 0
+              while i < n:
+                  c = src[i]
+                  if c == '/' and i + 1 < n and src[i + 1] == '/':
+                      j = src.find('\n', i)
+                      j = n if j == -1 else j
+                      for k in range(i, j):
+                          in_code[k] = False
+                      i = j
+                  elif c == '/' and i + 1 < n and src[i + 1] == '*':
+                      j = src.find('*/', i + 2)
+                      j = n if j == -1 else j + 2
+                      for k in range(i, j):
+                          in_code[k] = False
+                      i = j
+                  elif c in ('"', "'"):
+                      q = c
+                      in_code[i] = False
+                      i += 1
+                      while i < n:
+                          in_code[i] = False
+                          if src[i] == '\\' and i + 1 < n:
+                              i += 1
+                              in_code[i] = False
+                          elif src[i] == q:
+                              i += 1
+                              break
+                          i += 1
+                  else:
+                      i += 1
+
+              depth = [0] * (n + 1)
+              d = 0
+              for idx in range(n):
+                  depth[idx] = d
+                  if in_code[idx]:
+                      if src[idx] == '{':
+                          d += 1
+                      elif src[idx] == '}':
+                          d = max(0, d - 1)
+              depth[n] = d
+
+              op_pat = re.compile(r'\boperator\s+(?:new|delete)\s*(?:\[\s*\])?\s*\(')
+              spans = []
+              for m in op_pat.finditer(src):
+                  pos = m.start()
+                  if not in_code[pos] or depth[pos] != 0:
+                      continue
+                  prev = src[:pos].rstrip()
+                  if prev.endswith('::'):
+                      before_colons = prev[:-2].rstrip()
+                      if before_colons and (before_colons[-1].isalnum() or before_colons[-1] in ('_', '>')):
+                          continue
+                  p = m.end() - 1
+                  pdepth = 0
+                  while p < n:
+                      if in_code[p]:
+                          if src[p] == '(':
+                              pdepth += 1
+                          elif src[p] == ')':
+                              pdepth -= 1
+                              if pdepth == 0:
+                                  p += 1
+                                  break
+                      p += 1
+                  q = p
+                  brace_start = -1
+                  while q < n:
+                      if in_code[q]:
+                          if src[q] == '{':
+                              brace_start = q
+                              break
+                          elif src[q] == ';':
+                              break
+                      q += 1
+                  if brace_start == -1:
+                      continue
+                  b = brace_start
+                  bdepth = 0
+                  body_end = -1
+                  while b < n:
+                      if in_code[b]:
+                          if src[b] == '{':
+                              bdepth += 1
+                          elif src[b] == '}':
+                              bdepth -= 1
+                              if bdepth == 0:
+                                  body_end = b + 1
+                                  break
+                      b += 1
+                  if body_end == -1:
+                      continue
+                  sig_start = pos
+                  k = pos - 1
+                  while k >= 0:
+                      if in_code[k]:
+                          if src[k] in (';', '}', '{'):
+                              sig_start = k + 1
+                              break
+                          if src[k] == '\n':
+                              ls = src.rfind('\n', 0, k) + 1
+                              if src[ls:k].lstrip().startswith('#'):
+                                  sig_start = k + 1
+                                  break
+                      k -= 1
+                  else:
+                      sig_start = 0
+                  while sig_start < pos and src[sig_start] in (' ', '\t', '\r', '\n'):
+                      sig_start += 1
+                  spans.append((sig_start, body_end))
+
+              if not spans:
+                  return src, 0
+              spans.sort()
+              merged = [spans[0]]
+              for s, e in spans[1:]:
+                  if s <= merged[-1][1]:
+                      merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+                  else:
+                      merged.append((s, e))
+              out = []
+              cur = 0
+              for s, e in merged:
+                  out.append(src[cur:s])
+                  out.append("\n#if 0  // Disabled for LiveContainer libc++ allocator compatibility\n")
+                  out.append(src[s:e])
+                  out.append("\n#endif\n")
+                  cur = e
+              out.append(src[cur:])
+              return "".join(out), len(merged)
+
+          log_lines = []
+          total = 0
+          for dp, _, fns in os.walk("deps/rexglue-sdk"):
+              for fn in sorted(fns):
+                  if not fn.endswith((".c", ".cc", ".cpp", ".cxx", ".mm")):
+                      continue
+                  fp = os.path.join(dp, fn)
+                  txt = open(fp, encoding="utf-8", errors="replace").read()
+                  if "operator" in txt and ("new" in txt or "delete" in txt):
+                      new_txt, cnt = disable_global_new_delete(txt)
+                      if cnt > 0:
+                          with open(fp, "w", encoding="utf-8") as f:
+                              f.write(new_txt)
+                          total += cnt
+                          msg = f"[PATCH-SDK] Disabled {cnt} global operator new/delete override(s) in {fp}"
+                          print(msg)
+                          log_lines.append(msg + "\n")
+          with open("build_logs/host_alloc_patch.log", "a", encoding="utf-8") as f:
+              f.write("".join(log_lines))
+          print(f"[OK] Patched deps/rexglue-sdk global operator new/delete overrides: {total}")
+          PYEOF
+
       - name: Run ReXGlue 0.13.1 codegen for WolverineiOS & patch Xenith for LiveContainer
         run: |
           set -euo pipefail
@@ -541,7 +702,7 @@ jobs:
                               msg = f"[PATCH] Disabled {cnt} global operator new/delete override(s) in {fp}"
                               print(msg)
                               log_lines.append(msg + "\n")
-          with open("build_logs/host_alloc_patch.log", "w", encoding="utf-8") as f:
+          with open("build_logs/host_alloc_patch.log", "a", encoding="utf-8") as f:
               f.write("".join(log_lines) + f"\nTotal disabled overrides: {total_removed}\n")
           print(f"[OK] Total global operator new/delete overrides disabled: {total_removed}")
           PYEOF
