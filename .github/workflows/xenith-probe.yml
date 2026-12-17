@@ -1,0 +1,100 @@
+name: Xenith Repo Probe (30s)
+
+on:
+  workflow_dispatch:
+    inputs:
+      xenith_repo:
+        description: "Репозиторий Xenith"
+        required: true
+        default: "ibuhs/Xenith"
+        type: string
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Clone Xenith & inspect structure
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://github.com/${{ github.event.inputs.xenith_repo }}.git" xenith_repo
+          mkdir -p probe_out
+
+          python3 - << 'PYEOF'
+          import os, shutil
+
+          repo = "xenith_repo"
+          out = "probe_out"
+
+          # 1. Full file tree with sizes
+          tree_lines = []
+          wolverine_hits = []
+          total_files = 0
+
+          for dp, dns, fns in os.walk(repo):
+              dns[:] = sorted(d for d in dns if d != ".git")
+              for fn in sorted(fns):
+                  total_files += 1
+                  full = os.path.join(dp, fn)
+                  rel = os.path.relpath(full, repo)
+                  sz = os.path.getsize(full)
+                  tree_lines.append(f"{sz:10d}  {rel}")
+
+                  # Search text files for Wolverine / 41560816 / xmow
+                  if sz <= 512 * 1024 and not fn.endswith((".png", ".jpg", ".jpeg", ".webp", ".xcassets", ".a", ".dylib", ".zip", ".bin")):
+                      try:
+                          txt = open(full, encoding="utf-8", errors="ignore").read()
+                          low = txt.lower()
+                          if any(k in low for k in ("wolverine", "41560816", "xmow")):
+                              wolverine_hits.append(rel)
+                      except OSError:
+                          pass
+
+          with open(os.path.join(out, "file_tree.txt"), "w", encoding="utf-8") as f:
+              f.write(f"Total files: {total_files}\n")
+              f.write(f"Wolverine mentions: {wolverine_hits}\n\n")
+              f.write("\n".join(tree_lines) + "\n")
+
+          # 2. Copy docs, build scripts, manifests, CMake, Xcode configs, and key source files
+          keep_exts = (
+              ".md", ".txt", ".cmake", ".sh", ".py", ".json", ".toml", ".yml", ".yaml",
+              ".plist", ".entitlements", ".xcconfig", ".pbxproj", ".patch",
+              ".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm", ".swift",
+          )
+          copied = 0
+          copied_bytes = 0
+          max_total_bytes = 12 * 1024 * 1024  # cap at 12 MB total
+
+          for dp, dns, fns in os.walk(repo):
+              dns[:] = sorted(d for d in dns if d not in (".git", "third_party", "thirdparty", "external", "vendor", "Pods"))
+              for fn in sorted(fns):
+                  full = os.path.join(dp, fn)
+                  rel = os.path.relpath(full, repo)
+                  sz = os.path.getsize(full)
+                  is_interesting = (
+                      fn in ("CMakeLists.txt", "Makefile", "Podfile", "Package.swift", "Brewfile")
+                      or fn.lower().endswith(keep_exts)
+                  )
+                  if not is_interesting or sz > 600 * 1024:
+                      continue
+                  if copied_bytes + sz > max_total_bytes:
+                      continue
+                  dst = os.path.join(out, "files", rel)
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  shutil.copy2(full, dst)
+                  copied += 1
+                  copied_bytes += sz
+
+          summary = f"Total files in repo: {total_files}\nCopied text/source files: {copied} ({copied_bytes} bytes)\nWolverine hits: {wolverine_hits}\n"
+          print(summary)
+          with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as f:
+              f.write(summary)
+          PYEOF
+
+      - name: Upload Xenith probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xenith-probe
+          path: probe_out/
+          retention-days: 3
