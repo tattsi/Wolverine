@@ -12,13 +12,18 @@ on:
           - metal_and_vulkan
           - vulkan_only
       recomp_opt:
-        description: "Уровень оптимизации сгенерированного C++ (O1 быстрее и безопаснее по RAM, O2 быстрее в игре)"
+        description: "Уровень оптимизации сгенерированного C++ (O2 — максимум FPS, O1 — быстрее сборка)"
         required: true
-        default: "O1"
+        default: "O2"
         type: choice
         options:
-          - O1
           - O2
+          - O1
+      disable_occlusion_queries:
+        description: "Отключить UE3 occlusion queries (убирает GPU-статтеры и бустит FPS)"
+        required: true
+        default: true
+        type: boolean
       ios_template_repo:
         description: "Репа-донор iOS-оболочки (ibuhs/NFSMWiOS)"
         required: true
@@ -112,6 +117,8 @@ jobs:
           echo "MoltenVK iOS lib: $MOLTENVK_IOS"
 
       - name: Prepare XMOW workspace & run ReXGlue 0.13.1 codegen
+        env:
+          XMOW_DISABLE_OCCLUSION: ${{ github.event.inputs.disable_occlusion_queries }}
         run: |
           set -euo pipefail
           cp -R deps/ios-template/ios-app work/
@@ -168,38 +175,69 @@ jobs:
               assert os.path.isfile(os.path.join(gen_dir, req)), f"{req} missing!"
           audit.append(f"[OK] Generated {len(os.listdir(gen_dir))} files in {gen_dir}")
 
-          # 3. Чистый game_fixes.cpp под Wolverine (если __imp__sub_82B45838 реально существует — цепляем yield-хук)
+          # 3. Ищем реальные определения DEFINE_REX_FUNC(sub_...) в сгенерированных .cpp (ReXGlue 0.13.1)
           has_spin_impl = False
+          has_init_views = False
           for cpp in glob.glob(os.path.join(gen_dir, "*.cpp")):
-              if "__imp__sub_82B45838" in open(cpp, encoding="utf-8", errors="ignore").read():
+              txt = open(cpp, encoding="utf-8", errors="ignore").read()
+              if not has_spin_impl and ("DEFINE_REX_FUNC(sub_82B45838)" in txt or "__imp__sub_82B45838" in txt):
                   has_spin_impl = True
-                  audit.append(f"[OK] Found __imp__sub_82B45838 in {os.path.basename(cpp)}")
+                  audit.append(f"[OK] Found sub_82B45838 definition in {os.path.basename(cpp)}")
+              if not has_init_views and ("DEFINE_REX_FUNC(sub_82606A08)" in txt or "__imp__sub_82606A08" in txt):
+                  has_init_views = True
+                  audit.append(f"[OK] Found sub_82606A08 (FSceneRenderer::InitViews) in {os.path.basename(cpp)}")
+              if has_spin_impl and has_init_views:
                   break
+
+          disable_occ = os.environ.get("XMOW_DISABLE_OCCLUSION", "true").lower() == "true"
+          gf_lines = [
+              '// X-Men Origins: Wolverine (Title ID 41560816) - iOS performance & stability fixes.',
+              '#include "xmow_pch.h"',
+              '',
+              '#include <sched.h>',
+              '#include <cstdint>',
+              '#include <cstring>',
+              '',
+          ]
           if has_spin_impl:
-              game_fixes = "\n".join([
-                  '// X-Men Origins: Wolverine (Title ID 41560816) - iOS game fixes.',
-                  '#include "xmow_pch.h"',
-                  '',
-                  '#include <sched.h>',
-                  '',
+              gf_lines.extend([
+                  '// Direct3D GPU spin callback (из XMOW-nx):',
+                  '// пока возвращает 1 (ждёт GPU), отдаём ядро вместо пустого прожига 100% CPU.',
                   'REX_EXTERN(__imp__sub_82B45838);',
                   'REX_HOOK_RAW(sub_82B45838) {',
                   '  __imp__sub_82B45838(ctx, base);',
-                  '  if (ctx.r3.u32 != 0) {',
+                  '  if (ctx.r3.u32 == 1) {',
                   '    sched_yield();',
                   '  }',
                   '}',
                   '',
               ])
           else:
-              audit.append("[INFO] __imp__sub_82B45838 not present as weak alias — using clean game_fixes.cpp")
-              game_fixes = "\n".join([
-                  '// X-Men Origins: Wolverine (Title ID 41560816) - iOS game fixes.',
-                  '#include "xmow_pch.h"',
+              audit.append("[WARN] sub_82B45838 not found in generated .cpp!")
+
+          if has_init_views and disable_occ:
+              gf_lines.extend([
+                  '// UE3 FSceneRenderer::InitViews (из XMOW-nx xmow_perf_hooks.cpp):',
+                  '// временно выставляем GIgnoreAllOcclusionQueries (0x835E8C08) = 1 на время InitViews,',
+                  '// чтобы рендер-поток не вставал колом в ожидании hardware occlusion queries от GPU.',
+                  'REX_EXTERN(__imp__sub_82606A08);',
+                  'REX_HOOK_RAW(sub_82606A08) {',
+                  '  constexpr uint32_t kGIgnoreAllOcclusionQueries = 0x835E8C08u;',
+                  '  uint32_t prev_be = 0;',
+                  '  std::memcpy(&prev_be, base + kGIgnoreAllOcclusionQueries, sizeof(prev_be));',
+                  '  const uint32_t one_be = __builtin_bswap32(1u);',
+                  '  std::memcpy(base + kGIgnoreAllOcclusionQueries, &one_be, sizeof(one_be));',
+                  '  __imp__sub_82606A08(ctx, base);',
+                  '  std::memcpy(base + kGIgnoreAllOcclusionQueries, &prev_be, sizeof(prev_be));',
+                  '}',
                   '',
               ])
+              audit.append("[OK] Enabled UE3 GIgnoreAllOcclusionQueries hook in work/game_fixes.cpp")
+          else:
+              audit.append(f"[INFO] UE3 occlusion hook skipped (has_init_views={has_init_views}, disable_occ={disable_occ})")
+
           with open("work/game_fixes.cpp", "w", encoding="utf-8") as f:
-              f.write(game_fixes)
+              f.write("\n".join(gf_lines))
 
           # 4. Адаптируем work/ios-cpu/CMakeLists.txt под xmow
           cpu_cm = open("work/ios-cpu/CMakeLists.txt", encoding="utf-8").read()
@@ -655,7 +693,11 @@ jobs:
             2>&1 | tee build_logs/ios_app_cmake.log
 
           NCPU=$(sysctl -n hw.ncpu)
-          JOBS=$(( NCPU > 4 ? 4 : NCPU ))
+          if [ "${{ github.event.inputs.recomp_opt }}" = "O2" ]; then
+            JOBS=$(( NCPU > 3 ? 3 : NCPU ))
+          else
+            JOBS=$(( NCPU > 4 ? 4 : NCPU ))
+          fi
           echo "Building xmow.app with $JOBS parallel jobs..."
           cmake --build work/local/build-ios --parallel "$JOBS" \
             2>&1 | tee build_logs/ios_app_build.log
