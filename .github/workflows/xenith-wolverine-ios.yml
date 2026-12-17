@@ -1,1 +1,739 @@
+name: Xenith + Wolverine iOS Port (ReXGlue + XeniOS Metal)
 
+on:
+  workflow_dispatch:
+    inputs:
+      recomp_opt:
+        description: "Уровень оптимизации C++ Росомахи (O2 — максимум FPS, O1 — быстрее сборка)"
+        required: true
+        default: "O2"
+        type: choice
+        options:
+          - O2
+          - O1
+
+jobs:
+  build-xenith-ipa:
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode & check runner environment
+        run: |
+          set -euo pipefail
+          mkdir -p build_logs
+
+          CUR_SDK=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
+          CUR_MAJOR=${CUR_SDK%%.*}
+          if [ "${CUR_MAJOR:-0}" -lt 26 ]; then
+            BEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$BEST_XCODE" ]; then
+              echo "Switching Xcode to $BEST_XCODE..."
+              sudo xcode-select -s "$BEST_XCODE"
+            fi
+          fi
+
+          uname -a
+          sysctl -n hw.ncpu hw.memsize
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h
+
+      - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          NEED_BREW=()
+          command -v cmake >/dev/null 2>&1 || NEED_BREW+=(cmake)
+          command -v ninja >/dev/null 2>&1 || NEED_BREW+=(ninja)
+          if [ ${#NEED_BREW[@]} -gt 0 ]; then
+            brew install "${NEED_BREW[@]}"
+          fi
+          cmake --version
+          ninja --version
+
+      - name: Clone Xenith (sparse core) & WolverineiOS
+        run: |
+          set -euo pipefail
+          mkdir -p workspace
+
+          # 1. Sparse-клон Xenith без тяжёлых emulators/ и apps/ (экономит десятки гигабайт и минуты)
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/ibuhs/Xenith.git workspace/xenith
+          git -C workspace/xenith sparse-checkout set --cone ios-app game-host metal-driver tools third-party switch
+
+          # Автоматически дотягиваем любые соседние папки, на которые ссылаются #include "../<dir>/" в ios-app
+          python3 - << 'PYEOF'
+          import os, re, subprocess
+          x_dir = "workspace/xenith"
+          top_dirs = set(
+              subprocess.check_output(["git", "-C", x_dir, "ls-tree", "-d", "--name-only", "HEAD"], text=True).splitlines()
+          )
+          skip = {"emulators", "apps", "ios-app", "game-host", "metal-driver", "tools", "third-party", "switch"}
+          needed = set()
+          for sub in ("ios-app", "game-host"):
+              root = os.path.join(x_dir, sub)
+              if not os.path.isdir(root):
+                  continue
+              for dp, _, fns in os.walk(root):
+                  for fn in fns:
+                      if fn.endswith((".h", ".hpp", ".c", ".cc", ".cpp", ".m", ".mm", ".txt")):
+                          txt = open(os.path.join(dp, fn), encoding="utf-8", errors="ignore").read()
+                          for m in re.finditer(r'(?:#include|#import)\s*"\.\./([A-Za-z0-9_.-]+)/', txt):
+                              d = m.group(1)
+                              if d in top_dirs and d not in skip:
+                                  needed.add(d)
+          if needed:
+              print("[SPARSE] Auto-adding referenced Xenith dirs:", sorted(needed))
+              subprocess.run(["git", "-C", x_dir, "sparse-checkout", "add"] + sorted(needed), check=True)
+          PYEOF
+
+          # 2. Официальный порт Росомахи в соседнюю папку с точным id из games.json: x-men-origins-wolverine
+          git clone --depth 1 https://github.com/ibuhs/WolverineiOS.git workspace/x-men-origins-wolverine
+
+      - name: Locate default.xex in repo
+        run: |
+          set -euo pipefail
+          FOUND_XEX=$(find . -maxdepth 3 -iname "default.xex" -not -path "./workspace/*" -not -path "./deps/*" -print -quit)
+          if [ -z "$FOUND_XEX" ]; then
+            echo "::error::default.xex не найден в корне репозитория!"
+            exit 1
+          fi
+          mkdir -p workspace/x-men-origins-wolverine/local/input
+          cp "$FOUND_XEX" workspace/x-men-origins-wolverine/local/input/default.xex
+          shasum -a 256 workspace/x-men-origins-wolverine/local/input/default.xex | tee build_logs/xex_sha256.txt
+
+      - name: Download ReXGlue 0.13.1 macOS SDK
+        run: |
+          set -euo pipefail
+          mkdir -p deps/rexglue-sdk
+
+          curl -fSL "https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/rexglue-sdk-0.13.1-mac-arm64.zip" \
+            -o deps/rexglue-sdk.zip
+          unzip -q deps/rexglue-sdk.zip -d deps/rexglue-sdk
+          rm -f deps/rexglue-sdk.zip
+
+          REXGLUE_BIN=$(find "$PWD/deps/rexglue-sdk" -type f -name "rexglue" -print -quit)
+          test -n "$REXGLUE_BIN"
+          REXGLUE_SDK_ROOT=$(dirname "$(dirname "$REXGLUE_BIN")")
+          chmod +x "$REXGLUE_BIN"
+          test -f "$REXGLUE_SDK_ROOT/include/rex/ppc/context.h"
+          echo "REXGLUE_BIN=$REXGLUE_BIN" >> "$GITHUB_ENV"
+          echo "REXGLUE_SDK_ROOT=$REXGLUE_SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Run ReXGlue 0.13.1 codegen for WolverineiOS & patch Xenith for LiveContainer
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          import os, shutil, subprocess
+
+          audit = []
+          w_dir = "workspace/x-men-origins-wolverine"
+          x_dir = "workspace/xenith"
+
+          # 1. Копируем templates и wolverine_manifest.toml в local/ и запускаем codegen
+          shutil.copytree(os.path.join(w_dir, "templates"), os.path.join(w_dir, "local/templates"), dirs_exist_ok=True)
+          shutil.copy2(os.path.join(w_dir, "wolverine_manifest.toml"), os.path.join(w_dir, "local/wolverine_manifest.toml"))
+
+          rexglue_bin = os.environ["REXGLUE_BIN"]
+          res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
+                               cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
+          with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
+              f.write(f"Return code: {res.returncode}\n=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n")
+          print(res.stderr[-2000:])
+          if res.returncode != 0:
+              raise SystemExit(f"rexglue codegen failed with code {res.returncode}")
+          audit.append("[OK] WolverineiOS ReXGlue 0.13.1 codegen succeeded (with WolverineQueryPolled + WolverineRenderQueueEmpty hooks)")
+
+          # 2. Патчим xenith/metal-driver/build-ios.sh под AppleClang (-std=gnu++2a для C, -Wno-error, без | tail -3, + rpath/headerpad)
+          md_sh_path = os.path.join(x_dir, "metal-driver/build-ios.sh")
+          md_sh = open(md_sh_path, encoding="utf-8").read()
+          md_sh_new = md_sh.replace("sed 's/-std=gnu++20//'", "sed -E 's/-std=[^ ]+//g'")
+          md_sh_new = md_sh_new.replace("-c $D/shim/stb_image_write.c", "-Wno-error -c $D/shim/stb_image_write.c")
+          md_sh_new = md_sh_new.replace("python3 $D/recompile.py $XB $D/shim $OBJ | tail -3", "python3 $D/recompile.py $XB $D/shim $OBJ")
+          md_sh_new = md_sh_new.replace(
+              "-install_name @rpath/librexgpu-xenos-metal.dylib",
+              "-install_name @rpath/librexgpu-xenos-metal.dylib -Wl,-rpath,@loader_path -Wl,-headerpad_max_install_names"
+          )
+          assert md_sh_new != md_sh, "Failed to patch xenith/metal-driver/build-ios.sh"
+          with open(md_sh_path, "w", encoding="utf-8") as f:
+              f.write(md_sh_new)
+          audit.append("[PATCH] Patched xenith/metal-driver/build-ios.sh")
+
+          # 3. Патчим xenith/ios-app/CMakeLists.txt под LiveContainer (@loader_path/Frameworks + -Wl,-headerpad_max_install_names)
+          x_cm_path = os.path.join(x_dir, "ios-app/CMakeLists.txt")
+          x_cm = open(x_cm_path, encoding="utf-8").read()
+          assert 'INSTALL_RPATH "@executable_path/Frameworks"' in x_cm
+          x_cm = x_cm.replace(
+              'INSTALL_RPATH "@executable_path/Frameworks"',
+              'INSTALL_RPATH "@loader_path/Frameworks;@executable_path/Frameworks"'
+          )
+          x_cm += "\ntarget_link_options(xenith PRIVATE \"-Wl,-headerpad_max_install_names\")\n"
+          x_cm += "target_link_options(xenith_remoteio PRIVATE \"-Wl,-headerpad_max_install_names\")\n"
+          with open(x_cm_path, "w", encoding="utf-8") as f:
+              f.write(x_cm)
+          audit.append("[PATCH] Patched xenith/ios-app/CMakeLists.txt for LiveContainer")
+
+          # 4. Патчим xenith/ios-app/host.mm: поиск Frameworks через dladdr() для LiveContainer + поддержка распакованной папки game_root/
+          host_path = os.path.join(x_dir, "ios-app/host.mm")
+          host_mm = open(host_path, encoding="utf-8").read()
+          fw_helper = "\n".join([
+              'NSString* XenithFrameworksDir() {',
+              '  Dl_info info{};',
+              '  if (dladdr(reinterpret_cast<const void*>(&XenithFrameworksDir), &info) && info.dli_fname) {',
+              '    NSString* selfPath = [NSString stringWithUTF8String:info.dli_fname];',
+              '    NSString* candidate = [[selfPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Frameworks"];',
+              '    if ([NSFileManager.defaultManager fileExistsAtPath:candidate]) {',
+              '      return candidate;',
+              '    }',
+              '  }',
+              '  return NSBundle.mainBundle.privateFrameworksPath ?: @"";',
+              '}',
+              '',
+          ])
+          assert "NSString* Caches() {" in host_mm
+          host_mm = host_mm.replace("NSString* Caches() {", fw_helper + "NSString* Caches() {", 1)
+          host_mm = host_mm.replace("NSBundle.mainBundle.privateFrameworksPath", "XenithFrameworksDir()")
+          # Поддержка распакованной папки game_root внутри папки игры Xenith (Documents/Games/x-men-origins-wolverine/game_root/default.xex)
+          old_gr = '"--title.game_root=" + (folder / game.image).string()};'
+          new_gr = '"--title.game_root=" + (std::filesystem::exists(folder / "game_root" / "default.xex") ? (folder / "game_root").string() : (folder / game.image).string())};'
+          assert old_gr in host_mm, "Failed to locate game_root line in xenith/ios-app/host.mm"
+          host_mm = host_mm.replace(old_gr, new_gr, 1)
+          with open(host_path, "w", encoding="utf-8") as f:
+              f.write(host_mm)
+          audit.append("[PATCH] Patched xenith/ios-app/host.mm (LiveContainer dladdr Frameworks + game_root support)")
+
+          # 5. Патчим wolverine_ios/ios-app/main.mm: поиск metal через dladdr() для LiveContainer
+          w_main_path = os.path.join(w_dir, "ios-app/main.mm")
+          w_main = open(w_main_path, encoding="utf-8").read()
+          w_main = w_main.replace('#import <Foundation/Foundation.h>', '#import <Foundation/Foundation.h>\n#include <dlfcn.h>')
+          w_fw_helper = "\n".join([
+              'NSString* ResolveWolverineFrameworksDir() {',
+              '  Dl_info info{};',
+              '  if (dladdr(reinterpret_cast<const void*>(&ResolveWolverineFrameworksDir), &info) && info.dli_fname) {',
+              '    NSString* selfPath = [NSString stringWithUTF8String:info.dli_fname];',
+              '    NSString* dir = [selfPath stringByDeletingLastPathComponent];',
+              '    if ([NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"]]) {',
+              '      return dir;',
+              '    }',
+              '    NSString* sub = [dir stringByAppendingPathComponent:@"Frameworks"];',
+              '    if ([NSFileManager.defaultManager fileExistsAtPath:sub]) {',
+              '      return sub;',
+              '    }',
+              '  }',
+              '  return NSBundle.mainBundle.privateFrameworksPath ?: @"";',
+              '}',
+              '',
+          ])
+          assert "void AppendGraphicsDriver(" in w_main
+          w_main = w_main.replace("void AppendGraphicsDriver(", w_fw_helper + "void AppendGraphicsDriver(", 1)
+          w_main = w_main.replace("NSBundle.mainBundle.privateFrameworksPath", "ResolveWolverineFrameworksDir()")
+          with open(w_main_path, "w", encoding="utf-8") as f:
+              f.write(w_main)
+          audit.append("[PATCH] Patched wolverine_ios/ios-app/main.mm (dladdr Frameworks)")
+
+          out = "\n".join(audit)
+          print(out)
+          with open("build_logs/xenith_patch_audit.log", "w", encoding="utf-8") as f:
+              f.write(out + "\n")
+          PYEOF
+
+      - name: Restore cached ReXGlue 0.13.1 iOS runtime (WolverineiOS patches + LiveContainer)
+        id: cache-rexglue-wolverine
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
+            workspace/x-men-origins-wolverine/local/rexglue-source/include
+            workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
+          key: rexglue-0131-wolverine-xenith-lc-v1-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+
+      - name: Clone, patch & build ReXGlue 0.13.1 iOS runtime
+        if: ${{ steps.cache-rexglue-wolverine.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p deps/moltenvk
+          curl -fSL "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar" \
+            -o deps/MoltenVK-ios.tar
+          tar -xf deps/MoltenVK-ios.tar -C deps/moltenvk
+          rm -f deps/MoltenVK-ios.tar
+
+          MOLTENVK_IOS=$(find "$PWD/deps/moltenvk" -path "*/ios-arm64/libMoltenVK.a" -print -quit)
+          test -n "$MOLTENVK_IOS"
+
+          REX_SRC="workspace/x-men-origins-wolverine/local/rexglue-source"
+          git clone --branch v0.13.1 --depth 1 https://github.com/rexglue/rexglue-sdk.git "$REX_SRC"
+          git -C "$REX_SRC" submodule update --init --recursive --depth 1 -j"$(sysctl -n hw.ncpu)" \
+            || git -C "$REX_SRC" submodule update --init --recursive -j"$(sysctl -n hw.ncpu)"
+
+          for patch in workspace/x-men-origins-wolverine/runtime-patches/*.patch; do
+            echo "Applying $(basename "$patch")..."
+            git -C "$REX_SRC" apply "$PWD/$patch"
+          done
+
+          # LiveContainer dlopen() dladdr fallback + RTLD_DEFAULT
+          python3 - << 'PYEOF'
+          import os, re
+          rex_src = "workspace/x-men-origins-wolverine/local/rexglue-source"
+          dynlib_path = os.path.join(rex_src, "src/base/dynlib_posix.cpp")
+          if os.path.isfile(dynlib_path):
+              txt = open(dynlib_path, encoding="utf-8", errors="replace").read()
+              m_inc = re.search(r'^#include\s+<dlfcn\.h>.*$', txt, flags=re.M)
+              if m_inc and "RexLiveContainerDlopen" not in txt:
+                  before = txt[:m_inc.end()]
+                  after = txt[m_inc.end():]
+                  dlopen_pat = re.compile(r'(?<![A-Za-z0-9_"])(?:::)?dlopen\s*\(')
+                  new_after, count = dlopen_pat.subn("RexLiveContainerDlopen(", after)
+                  if count > 0:
+                      helper = "\n".join([
+                          "",
+                          "#include <cstring>",
+                          "#include <string>",
+                          "namespace {",
+                          "[[maybe_unused]] void* RexLiveContainerDlopen(const char* path, int flags) {",
+                          "  void* h = ::dlopen(path, flags);",
+                          "  if (h || !path || !*path) {",
+                          "    return h;",
+                          "  }",
+                          "  Dl_info info{};",
+                          "  if (::dladdr(reinterpret_cast<const void*>(&RexLiveContainerDlopen), &info) && info.dli_fname) {",
+                          "    const char* self_slash = std::strrchr(info.dli_fname, '/');",
+                          "    if (self_slash) {",
+                          "      const char* base_name = std::strrchr(path, '/');",
+                          "      base_name = base_name ? (base_name + 1) : path;",
+                          "      std::string candidate(info.dli_fname, static_cast<size_t>(self_slash - info.dli_fname + 1));",
+                          "      candidate += base_name;",
+                          "      h = ::dlopen(candidate.c_str(), flags);",
+                          "    }",
+                          "  }",
+                          "  return h;",
+                          "}",
+                          "}  // namespace",
+                          "",
+                      ])
+                      with open(dynlib_path, "w", encoding="utf-8") as f:
+                          f.write(before + helper + new_after)
+                      print(f"[OK] Patched {count} dlopen() call(s) in {dynlib_path}")
+          PYEOF
+
+          IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cmake -S "$REX_SRC" -B "$REX_SRC/out/build/ios-arm64" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_MACOSX_BUNDLE=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_BUILD_TESTS=OFF \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DIconv_IS_BUILT_IN=OFF \
+            -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path" \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
+            2>&1 | tee build_logs/rexglue_cmake.log
+
+          cmake --build "$REX_SRC/out/build/ios-arm64" --parallel "$(sysctl -n hw.ncpu)" --target \
+            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan \
+            rexapu-sdl3 rexhid-sdl3 rexui-sdl3 \
+            2>&1 | tee build_logs/rexglue_build.log
+
+          mkdir -p "$REX_SRC/out/ios-arm64"
+          if [ ! -f "$REX_SRC/out/ios-arm64/librexbase.dylib" ]; then
+            find "$REX_SRC/out/build/ios-arm64" -name "*.dylib" -exec cp -a {} "$REX_SRC/out/ios-arm64/" \;
+          fi
+          test -f "$REX_SRC/out/ios-arm64/librexbase.dylib"
+
+          # Освобождаем место на диске после сборки ReXGlue
+          rm -rf "$REX_SRC/out/build" "$REX_SRC/.git" deps/moltenvk
+          df -h
+
+      - name: Save ReXGlue 0.13.1 iOS runtime cache
+        if: ${{ steps.cache-rexglue-wolverine.outputs.cache-hit != 'true' && success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
+            workspace/x-men-origins-wolverine/local/rexglue-source/include
+            workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
+          key: rexglue-0131-wolverine-xenith-lc-v1-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+
+      - name: Restore cached Xenith XeniOS Metal driver
+        id: cache-xenith-metal
+        uses: actions/cache/restore@v4
+        with:
+          path: workspace/xenith/local/xenios-gpu/ios
+          key: xenith-metal-driver-ios26-v1-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+
+      - name: Ensure Metal Toolchain is available
+        if: ${{ steps.cache-xenith-metal.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          if xcrun -sdk iphoneos metal --version && xcrun -sdk macosx metal --version; then
+            echo "[OK] Metal Toolchain ready."
+            exit 0
+          fi
+          sudo xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build Xenith XeniOS Metal driver (librexgpu-xenos-metal.dylib)
+        if: ${{ steps.cache-xenith-metal.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/xenios-jp/XeniOS/commits/0761cac" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))")
+
+          mkdir -p deps/XeniOS
+          if [ ${#FULL_SHA} -eq 40 ]; then
+            git -C deps/XeniOS init
+            git -C deps/XeniOS remote add origin https://github.com/xenios-jp/XeniOS.git
+            git -C deps/XeniOS fetch --depth 1 origin "$FULL_SHA"
+            git -C deps/XeniOS checkout FETCH_HEAD
+          else
+            rm -rf deps/XeniOS
+            git clone https://github.com/xenios-jp/XeniOS.git deps/XeniOS
+            git -C deps/XeniOS checkout 0761cac
+          fi
+
+          # Применяем 6 патчей Xenith для XeniOS Metal (pipeline-cache, edram-ranges, descriptor-pool и т.д.)
+          for patch in workspace/xenith/metal-driver/patches/*.patch; do
+            echo "Applying Xenith Metal patch $(basename "$patch")..."
+            git -C deps/XeniOS apply "$PWD/$patch" || echo "::warning::Patch $(basename "$patch") already applied or skipped"
+          done
+
+          (
+            cd deps/XeniOS
+            python3 ./xenia-build.py slang
+            SUBMODS=$(grep -oE 'path = .+' .gitmodules | sed 's/path = //; s/[[:space:]]*$//' \
+              | grep -Ev '^(third_party/DirectXShaderCompiler|third_party/mesa)$')
+            git submodule update --init --depth=1 -j"$(sysctl -n hw.ncpu)" $SUBMODS \
+              || git submodule update --init -j"$(sysctl -n hw.ncpu)" $SUBMODS
+            git submodule update --init --recursive --depth=1 -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets \
+              || git submodule update --init --recursive -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets
+            python3 ./xenia-build.py fetchdata || true
+
+            cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build build-host --target xenia-shader-cc --parallel "$(sysctl -n hw.ncpu)"
+            XENIA_SHADER_CC=$(find "$PWD/build-host" -type f -name "xenia-shader-cc" -perm -u+x -print -quit)
+            test -n "$XENIA_SHADER_CC"
+
+            mkdir -p build/data_repos/game-compatibility
+            cmake -S . -B build-ios -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DCMAKE_SYSTEM_NAME=iOS \
+              -DCMAKE_OSX_SYSROOT=iphoneos \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+              -DXENIA_BUILD_IOS_TRACE_APP=OFF \
+              -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
+              -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC"
+            python3 -c "import runpy; m=runpy.run_path('xenia-build.py'); m.get('generate_version_h', lambda *a: None)('build-ios')" || true
+          )
+
+          python3 - << 'PYEOF' 2>&1 | tee build_logs/xenios_ios_build.log
+          import os, re, shutil, subprocess
+
+          os.chdir("deps/XeniOS")
+          ncpu = str(os.cpu_count() or 3)
+          raw_targets = subprocess.check_output(["ninja", "-C", "build-ios", "-t", "targets", "all"], text=True)
+          all_targets = [l.split(":", 1)[0].strip() for l in raw_targets.splitlines() if ":" in l]
+          target_set = set(all_targets)
+
+          shader_targets = sorted(set(
+              t for t in all_targets
+              if (t.endswith(".h") and any(k in t.lower() for k in ("shader", "bytecode", "generated/")))
+              or ("shader" in t.lower() and "/" not in t and not any(k in t.lower() for k in ("shader-cc", "test", "trace")))
+          ))
+          for i in range(0, len(shader_targets), 100):
+              subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + shader_targets[i:i + 100], check=True)
+
+          core_candidates = ["xenia-base", "xenia-ui", "xenia-gpu", "xenia-gpu-metal", "xenia-ui-metal"]
+          core_targets = [t for t in core_candidates if t in target_set]
+          subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + core_targets, check=True)
+
+          needed_libs = [
+              "libxenia-ui-metal.a", "libxenia-ui.a", "libxenia-base.a",
+              "libspirv2air.a", "libairbc.a", "libmtlb.a",
+              "libglslang-spirv.a", "libfmt.a", "libsnappy.a",
+              "libxxhash.a", "libzlib-ng.a",
+          ]
+          os.makedirs("build-ios/obj/iOS", exist_ok=True)
+          def find_built(libname):
+              for dp, _, fns in os.walk("build-ios"):
+                  if libname in fns:
+                      return os.path.join(dp, libname)
+              return None
+
+          missing = []
+          for lib in needed_libs:
+              dst = os.path.join("build-ios/obj/iOS", lib)
+              if os.path.isfile(dst):
+                  continue
+              built = find_built(lib)
+              if built:
+                  shutil.copy2(built, dst)
+                  continue
+              matches = [t for t in all_targets if t == lib or t.endswith("/" + lib)]
+              if matches:
+                  missing.append(matches[0])
+          if missing:
+              subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + missing, check=True)
+              for lib in needed_libs:
+                  dst = os.path.join("build-ios/obj/iOS", lib)
+                  if not os.path.isfile(dst):
+                      built = find_built(lib)
+                      if built:
+                          shutil.copy2(built, dst)
+          PYEOF
+
+          XENIOS_SOURCE="$PWD/deps/XeniOS" \
+          XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
+          REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
+          REXGLUE_SOURCE="$PWD/workspace/x-men-origins-wolverine/local/rexglue-source" \
+            bash -eo pipefail workspace/xenith/metal-driver/build-ios.sh \
+            2>&1 | tee build_logs/metal_driver_build.log
+
+          test -f workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+
+          # Удаляем исходники и билды XeniOS после сборки dylib — освобождает несколько гигабайт перед сборкой Росомахи
+          rm -rf deps/XeniOS
+          df -h
+
+      - name: Save Xenith XeniOS Metal driver cache
+        if: ${{ steps.cache-xenith-metal.outputs.cache-hit != 'true' && success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: workspace/xenith/local/xenios-gpu/ios
+          key: xenith-metal-driver-ios26-v1-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+
+      - name: Build WolverineiOS object files (needed by Xenith prepare.py)
+        run: |
+          set -euo pipefail
+          W_DIR="$PWD/workspace/x-men-origins-wolverine"
+          METAL_DYLIB="$PWD/workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
+          test -f "$METAL_DYLIB"
+
+          cmake -S "$W_DIR/ios-app" -B "$W_DIR/local/build-ios" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_RECOMP_OPTIMIZATION="${{ github.event.inputs.recomp_opt }}" \
+            -DREXGLUE_SDK="$REXGLUE_SDK_ROOT" \
+            -DREXGLUE_IOS_SOURCE="$W_DIR/local/rexglue-source" \
+            -DWOLVERINE_METAL_DRIVER="$METAL_DYLIB" \
+            2>&1 | tee build_logs/wolverine_cmake.log
+
+          NCPU=$(sysctl -n hw.ncpu)
+          if [ "${{ github.event.inputs.recomp_opt }}" = "O2" ]; then
+            JOBS=$(( NCPU > 2 ? 2 : NCPU ))
+          else
+            JOBS=$(( NCPU > 3 ? 3 : NCPU ))
+          fi
+          echo "Building WolverineiOS with $JOBS parallel jobs..."
+          cmake --build "$W_DIR/local/build-ios" --parallel "$JOBS" \
+            2>&1 | tee build_logs/wolverine_build.log
+          df -h
+
+      - name: Stage & build Xenith iOS app (with Wolverine inside)
+        run: |
+          set -euo pipefail
+          X_DIR="$PWD/workspace/xenith"
+          REX_SRC="$PWD/workspace/x-men-origins-wolverine/local/rexglue-source"
+          METAL_DYLIB="$X_DIR/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
+
+          python3 "$X_DIR/tools/prepare.py" 2>&1 | tee build_logs/xenith_prepare.log
+
+          cmake -S "$X_DIR/ios-app" -B "$X_DIR/local/build-ios" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_SDK="$REXGLUE_SDK_ROOT" \
+            -DREXGLUE_IOS_SOURCE="$REX_SRC" \
+            -DXENITH_METAL_DRIVER="$METAL_DYLIB" \
+            2>&1 | tee build_logs/xenith_cmake.log
+
+          cmake --build "$X_DIR/local/build-ios" --parallel "$(sysctl -n hw.ncpu)" \
+            2>&1 | tee build_logs/xenith_build.log
+
+          # Освобождаем промежуточные .o файлы Росомахи перед упаковкой IPA
+          rm -rf workspace/x-men-origins-wolverine/local/build-ios
+          df -h
+
+      - name: Package unsigned Xenith-Wolverine-iOS.ipa (with LiveContainer RPATH fix & Vulkan strip)
+        run: |
+          set -euo pipefail
+          APP_BUNDLE=$(find workspace/xenith/local/build-ios -maxdepth 2 -type d -name "xenith.app" -print -quit)
+          if [ -z "$APP_BUNDLE" ]; then
+            echo "::error::xenith.app не найден!"
+            find workspace/xenith/local/build-ios -maxdepth 2
+            exit 1
+          fi
+
+          mkdir -p dist/Payload
+          cp -R "$APP_BUNDLE" dist/Payload/xenith.app
+          cp workspace/x-men-origins-wolverine/ios-app/App.entitlements dist/Xenith.entitlements
+
+          python3 - << 'PYEOF' 2>&1 | tee build_logs/macho_rpath_audit.log
+          import glob, os, subprocess
+
+          app_root = "dist/Payload/xenith.app"
+          app_bin = os.path.join(app_root, "xenith")
+          fw_dir = os.path.join(app_root, "Frameworks")
+          metal_dylib = os.path.join(fw_dir, "librexgpu-xenos-metal.dylib")
+
+          MACHO_MAGICS = {
+              b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64
+              b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
+              b"\xce\xfa\xed\xfe",  # MH_MAGIC
+              b"\xfe\xed\xfa\xce",  # MH_CIGAM
+              b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+              b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+          }
+
+          def is_macho(path):
+              if not os.path.isfile(path) or os.path.islink(path):
+                  return False
+              try:
+                  with open(path, "rb") as f:
+                      return f.read(4) in MACHO_MAGICS
+              except OSError:
+                  return False
+
+          def list_machos(root):
+              found = []
+              for dp, _, fns in os.walk(root):
+                  for fn in fns:
+                      p = os.path.join(dp, fn)
+                      if is_macho(p):
+                          found.append(p)
+              return sorted(found)
+
+          def get_rpaths(path):
+              out = subprocess.check_output(["otool", "-l", path], text=True)
+              rpaths = []
+              lines = out.splitlines()
+              for i, line in enumerate(lines):
+                  if "cmd LC_RPATH" in line:
+                      for j in range(i + 1, min(i + 6, len(lines))):
+                          s = lines[j].strip()
+                          if s.startswith("path "):
+                              rpaths.append(s.split(" ", 1)[1].split(" (offset")[0].strip())
+                              break
+              return rpaths
+
+          def get_deps(path, is_dylib=False):
+              out = subprocess.check_output(["otool", "-L", path], text=True)
+              entries = []
+              for line in out.splitlines()[1:]:
+                  s = line.strip()
+                  if s:
+                      entries.append(s.split(" (compatibility")[0].strip())
+              if is_dylib and entries:
+                  return entries[0], entries[1:]
+              return None, entries
+
+          def run_int(args, allow_warn=False):
+              res = subprocess.run(["install_name_tool"] + args, capture_output=True, text=True)
+              if res.returncode != 0:
+                  err = (res.stderr or res.stdout).strip()
+                  if allow_warn and "do not fit" in err:
+                      print(f"[WARN] install_name_tool skipped: {args[-1]} -> {err}")
+                      return
+                  raise SystemExit(f"install_name_tool failed ({args}): {err}")
+
+          # Безопасно вырезаем неиспользуемый Vulkan/MoltenVK драйвер из IPA,
+          # если Metal-драйвер на месте и ни один Mach-O внутри .app не слинкован с ним напрямую
+          if os.path.isfile(metal_dylib):
+              for candidate in ("librexgpu-xenos-vulkan.dylib", "libMoltenVK.dylib"):
+                  cand_path = os.path.join(fw_dir, candidate)
+                  if not os.path.isfile(cand_path):
+                      continue
+                  referrers = []
+                  for bin_path in list_machos(app_root):
+                      if os.path.samefile(bin_path, cand_path):
+                          continue
+                      _, deps = get_deps(bin_path, is_dylib=bin_path.endswith(".dylib"))
+                      if any(os.path.basename(d) == candidate for d in deps):
+                          referrers.append(os.path.relpath(bin_path, app_root))
+                  if not referrers:
+                      size_mb = os.path.getsize(cand_path) / (1024 * 1024)
+                      os.remove(cand_path)
+                      print(f"[STRIP] Removed unused {candidate} ({size_mb:.2f} MB) — Metal driver present, 0 direct Mach-O links")
+                  else:
+                      print(f"[KEEP] Keeping {candidate} — directly linked by: {', '.join(referrers)}")
+
+          dylibs = sorted(glob.glob(os.path.join(fw_dir, "*.dylib")))
+
+          rpaths = get_rpaths(app_bin)
+          if "@loader_path/Frameworks" not in rpaths:
+              run_int(["-add_rpath", "@loader_path/Frameworks", app_bin])
+          _, app_deps = get_deps(app_bin, is_dylib=False)
+          for dep in app_deps:
+              if dep.startswith("@executable_path/Frameworks/"):
+                  run_int(["-change", dep, f"@rpath/{os.path.basename(dep)}", app_bin])
+
+          for dl in dylibs:
+              bn = os.path.basename(dl)
+              os.chmod(dl, 0o755)
+              own_id, dl_deps = get_deps(dl, is_dylib=True)
+              if own_id != f"@rpath/{bn}":
+                  run_int(["-id", f"@rpath/{bn}", dl], allow_warn=True)
+              drp = get_rpaths(dl)
+              if "@executable_path/Frameworks" in drp and "@loader_path" not in drp:
+                  run_int(["-rpath", "@executable_path/Frameworks", "@loader_path", dl])
+              else:
+                  if "@executable_path/Frameworks" in drp:
+                      run_int(["-delete_rpath", "@executable_path/Frameworks", dl])
+                  if "@loader_path" not in drp:
+                      run_int(["-add_rpath", "@loader_path", dl], allow_warn=True)
+              for dep in dl_deps:
+                  if dep.startswith("@executable_path/Frameworks/"):
+                      run_int(["-change", dep, f"@rpath/{os.path.basename(dep)}", dl])
+
+          print("=== xenith LC_RPATH ===", get_rpaths(app_bin))
+          print("=== Frameworks count ===", len(dylibs))
+          for dl in dylibs:
+              print(" ", os.path.basename(dl), "rpaths=", get_rpaths(dl))
+          PYEOF
+
+          (
+            cd dist
+            zip -r -y -q Xenith-Wolverine-iOS-unsigned.ipa Payload
+          )
+          ls -lh dist/Xenith-Wolverine-iOS-unsigned.ipa
+
+      - name: Upload Xenith + Wolverine IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: xenith-wolverine-ios-ipa
+          path: |
+            dist/Xenith-Wolverine-iOS-unsigned.ipa
+            dist/Xenith.entitlements
+            build_logs/codegen.log
+            build_logs/xenith_patch_audit.log
+            build_logs/xenith_prepare.log
+            build_logs/macho_rpath_audit.log
+          retention-days: 7
+
+      - name: Upload diagnostic logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xenith-build-failure-logs
+          path: build_logs/
+          retention-days: 3
