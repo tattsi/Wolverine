@@ -604,9 +604,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v2-${{ hashFiles('workspace/xenith/metal-driver/**') }}
-          restore-keys: |
-            xenith-metal-driver-ios26-v1-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v3-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         id: check-xenith-metal
@@ -617,7 +615,8 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          BAD_REFS=$(nm -m "$METAL_DYLIB" 2>/dev/null | grep -E 'from librex.*(__Zn[wa]|__Zd[la])' || true)
+          # nm -m печатает: "(undefined) external __ZdaPv (from librexbase)" — символ идёт ПЕРЕД "from librex"
+          BAD_REFS=$(nm -m "$METAL_DYLIB" 2>/dev/null | grep -E '(__Zn[wa]|__Zd[la]).*from librex' || true)
           BAD_EXPS=$(nm -gU "$METAL_DYLIB" 2>/dev/null | grep -E ' [TtSsWw] (__Zn[wa]|__Zd[la])' || true)
           if [ -n "$BAD_REFS" ] || [ -n "$BAD_EXPS" ]; then
             echo "[REBUILD] Cached Metal driver binds/exports operator new/delete via librex* — rebuilding cleanly..."
@@ -764,17 +763,28 @@ jobs:
 
           test -f workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
 
+          # Проверяем, что новый Metal-драйвер не ссылается на operator new/delete из librex* и не экспортирует их сам
+          METAL_BAD_REFS=$(nm -m workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib 2>/dev/null | grep -E '(__Zn[wa]|__Zd[la]).*from librex' || true)
+          METAL_BAD_EXPS=$(nm -gU workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib 2>/dev/null | grep -E ' [TtSsWw] (__Zn[wa]|__Zd[la])' || true)
+          if [ -n "$METAL_BAD_REFS" ] || [ -n "$METAL_BAD_EXPS" ]; then
+            echo "::error::librexgpu-xenos-metal.dylib всё ещё привязан к operator new/delete из librex*!"
+            echo "$METAL_BAD_REFS"
+            echo "$METAL_BAD_EXPS"
+            exit 1
+          fi
+          echo "[OK] Built librexgpu-xenos-metal.dylib binds operator new/delete cleanly to system libc++."
+
           # Удаляем исходники и билды XeniOS после сборки dylib — освобождает несколько гигабайт перед сборкой Росомахи
           rm -rf deps/XeniOS
           df -h
 
       - name: Save Xenith XeniOS Metal driver cache
-        if: ${{ steps.cache-xenith-metal.outputs.cache-hit != 'true' && success() }}
+        if: ${{ steps.check-xenith-metal.outputs.ready != 'true' && success() }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v2-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v3-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore cached WolverineiOS object files
         id: cache-wolverine-obj
@@ -1000,15 +1010,23 @@ jobs:
 
           print("=== Allocator ABI audit (LiveContainer) ===")
           import re as _re
-          bad_alloc_bins = []
+          bad_exports = []
+          bad_bindings = []
           for p in [app_bin] + dylibs:
-              nm_out = subprocess.run(["nm", "-gU", p], capture_output=True, text=True).stdout
-              hits = [ln for ln in nm_out.splitlines() if _re.search(r' [TtSsWw] (__Zn[wa]|__Zd[la])', ln)]
-              if hits:
-                  bad_alloc_bins.append((os.path.basename(p), hits))
-                  print(f"  [WARN] {os.path.basename(p)} exports {len(hits)} operator new/delete symbol(s)")
-          if not bad_alloc_bins:
-              print("  [OK] 0 operator new/delete exports across xenith and all Frameworks/*.dylib")
+              bn = os.path.basename(p)
+              nm_exp = subprocess.run(["nm", "-gU", p], capture_output=True, text=True).stdout
+              exp_hits = [ln for ln in nm_exp.splitlines() if _re.search(r' [TtSsWw] (__Zn[wa]|__Zd[la])', ln)]
+              if exp_hits:
+                  bad_exports.append((bn, exp_hits))
+                  print(f"  [ERR] {bn} exports {len(exp_hits)} operator new/delete symbol(s)")
+              nm_bind = subprocess.run(["nm", "-m", p], capture_output=True, text=True).stdout
+              bind_hits = [ln for ln in nm_bind.splitlines() if _re.search(r'(__Zn[wa]|__Zd[la]).*from librex', ln)]
+              if bind_hits:
+                  bad_bindings.append((bn, bind_hits))
+                  print(f"  [ERR] {bn} binds {len(bind_hits)} operator new/delete symbol(s) to librex*: {bind_hits[0].strip()}")
+          if bad_exports or bad_bindings:
+              raise SystemExit("Allocator ABI audit failed: stale librex* operator new/delete export or binding detected!")
+          print("  [OK] 0 operator new/delete exports AND 0 librex* bindings across xenith and all Frameworks/*.dylib")
           PYEOF
 
           (
