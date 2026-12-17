@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           mkdir -p build_logs
 
-          # Если дефолтный iPhoneOS SDK ниже 26.0, автоматически выбираем самый свежий Xcode на раннере
+          # Если дефолтный iPhoneOS SDK ниже 26.0, выбираем самый свежий Xcode на раннере
           CUR_SDK=$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "0")
           CUR_MAJOR=${CUR_SDK%%.*}
           if [ "${CUR_MAJOR:-0}" -lt 26 ]; then
@@ -66,7 +66,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/ccache
-          key: xmow-ios-ccache-${{ github.event.inputs.recomp_opt }}-v2
+          key: xmow-ios-ccache-${{ github.event.inputs.recomp_opt }}-v4
           restore-keys: |
             xmow-ios-ccache-
 
@@ -100,6 +100,8 @@ jobs:
           REXGLUE_BIN=$(find "$PWD/deps/rexglue-sdk" -type f -name "rexglue" | head -n 1)
           REXGLUE_SDK_ROOT=$(dirname "$(dirname "$REXGLUE_BIN")")
           chmod +x "$REXGLUE_BIN"
+          test -f "$REXGLUE_SDK_ROOT/include/rex/ppc/context.h"
+          test -f "$REXGLUE_SDK_ROOT/lib/cmake/rexglue/rexglue_recomp_options.cmake"
           echo "REXGLUE_BIN=$REXGLUE_BIN" >> "$GITHUB_ENV"
           echo "REXGLUE_SDK_ROOT=$REXGLUE_SDK_ROOT" >> "$GITHUB_ENV"
           echo "ReXGlue SDK root: $REXGLUE_SDK_ROOT"
@@ -129,6 +131,8 @@ jobs:
 
           python3 - << 'PYEOF'
           import glob, os, re, subprocess
+
+          audit = []
 
           # 1. Чистим xmow_config.toml от свитч-специфичных ключей и переносим setjmp/longjmp в манифест
           raw_cfg = open("deps/XMOW-nx/app/codegen/xmow_config.toml", encoding="utf-8").read()
@@ -168,21 +172,23 @@ jobs:
               raise SystemExit(f"rexglue codegen failed with code {res.returncode}")
 
           gen_dir = "work/local/generated/default"
-          assert os.path.isfile(os.path.join(gen_dir, "sources.cmake")), "sources.cmake missing!"
-          assert os.path.isfile(os.path.join(gen_dir, "xmow_pch.h")), "xmow_pch.h missing!"
-          assert os.path.isfile(os.path.join(gen_dir, "xmow_init.h")), "xmow_init.h missing!"
-          print(f"[OK] Generated {len(os.listdir(gen_dir))} files in {gen_dir}")
+          for req in ("sources.cmake", "xmow_pch.h", "xmow_init.h"):
+              assert os.path.isfile(os.path.join(gen_dir, req)), f"{req} missing!"
+          audit.append(f"[OK] Generated {len(os.listdir(gen_dir))} files in {gen_dir}")
 
-          # Проверяем наличие sub_82B45838 (D3D GPU spin callback из XMOW-nx) для безопасного yield-хука
-          has_spin_fn = False
-          for h in glob.glob(os.path.join(gen_dir, "xmow_funcs.*.h")):
-              if "sub_82B45838" in open(h, encoding="utf-8", errors="ignore").read():
-                  has_spin_fn = True
+          # Проверяем реальное определение __imp__sub_82B45838 в сгенерированных .cpp (гарантирует успешную линковку)
+          has_spin_impl = False
+          for cpp in glob.glob(os.path.join(gen_dir, "*.cpp")):
+              txt = open(cpp, encoding="utf-8", errors="ignore").read()
+              if "__imp__sub_82B45838" in txt:
+                  has_spin_impl = True
+                  audit.append(f"[OK] Found __imp__sub_82B45838 definition in {os.path.basename(cpp)}")
                   break
-          print(f"[INFO] Found sub_82B45838 in generated headers: {has_spin_fn}")
+          if not has_spin_impl:
+              audit.append("[INFO] __imp__sub_82B45838 not found in generated .cpp — skipping spin hook safely")
 
           # 3. Пишем game_fixes.cpp под Wolverine (без NFSMW-адресов)
-          if has_spin_fn:
+          if has_spin_impl:
               game_fixes = "\n".join([
                   '// X-Men Origins: Wolverine (Title ID 41560816) - iOS game fixes.',
                   '#include "xmow_pch.h"',
@@ -253,26 +259,42 @@ jobs:
 
           helper_code = "\n".join([
               '',
+              'bool HasDefaultXex(NSFileManager* fm, NSString* dir) {',
+              '  return [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"default.xex"]] ||',
+              '         [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"DEFAULT.XEX"]] ||',
+              '         [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"Default.xex"]];',
+              '}',
+              '',
               'std::string ResolveGameRoot(const std::string& docsRoot) {',
               '  NSFileManager* fm = [NSFileManager defaultManager];',
               '  NSString* docs = [NSString stringWithUTF8String:docsRoot.c_str()];',
               '',
               '  // 1. Распакованная папка Documents/game_root (удобно для русифицированной Freeboot-сборки)',
               '  NSString* unpackedSub = [docs stringByAppendingPathComponent:@"game_root"];',
-              '  if ([fm fileExistsAtPath:[unpackedSub stringByAppendingPathComponent:@"default.xex"]]) {',
+              '  if (HasDefaultXex(fm, unpackedSub)) {',
               '    return std::string(unpackedSub.fileSystemRepresentation);',
               '  }',
               '  // 2. Распакованный default.xex прямо в корне Documents',
-              '  if ([fm fileExistsAtPath:[docs stringByAppendingPathComponent:@"default.xex"]]) {',
+              '  if (HasDefaultXex(fm, docs)) {',
               '    return docsRoot;',
               '  }',
-              '  // 3. Любой .iso файл в Documents (не нужно переименовывать длинное имя Redump ISO)',
-              '  NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:docs error:nil];',
+              '  // 3. Любой .iso файл в Documents (приоритет имени с wolverine)',
+              '  NSArray<NSString*>* rawItems = [fm contentsOfDirectoryAtPath:docs error:nil];',
+              '  NSArray<NSString*>* items = [rawItems sortedArrayUsingSelector:@selector(compare:)];',
+              '  NSString* fallbackIso = nil;',
               '  for (NSString* item in items) {',
               '    if ([item.pathExtension.lowercaseString isEqualToString:@"iso"]) {',
               '      NSString* full = [docs stringByAppendingPathComponent:item];',
-              '      return std::string(full.fileSystemRepresentation);',
+              '      if ([item.lowercaseString containsString:@"wolverine"]) {',
+              '        return std::string(full.fileSystemRepresentation);',
+              '      }',
+              '      if (!fallbackIso) {',
+              '        fallbackIso = full;',
+              '      }',
               '    }',
+              '  }',
+              '  if (fallbackIso) {',
+              '    return std::string(fallbackIso.fileSystemRepresentation);',
               '  }',
               '  return docsRoot + "/wolverine.iso";',
               '}',
@@ -288,35 +310,44 @@ jobs:
           with open("work/ios-app/main.mm", "w", encoding="utf-8") as f:
               f.write(main_mm)
 
-          # Заменяем оставшиеся упоминания NFS Most Wanted / Title ID 454107D9 в ios-app
-          for path in glob.glob("work/ios-app/*.mm") + glob.glob("work/ios-app/*.h"):
-              if os.path.basename(path) == "main.mm":
+          # Заменяем упоминания NFS Most Wanted, заголовков nfsmw_* и Title ID 454107D9 в остальных файлах ios-app
+          for path in sorted(glob.glob("work/ios-app/*.mm") + glob.glob("work/ios-app/*.h")):
+              bn = os.path.basename(path)
+              if bn == "main.mm":
                   continue
               txt = open(path, encoding="utf-8", errors="ignore").read()
-              new_txt = txt.replace("NFS Most Wanted", "Wolverine").replace("454107D9", "41560816")
+              new_txt = txt.replace("NFS Most Wanted", "Wolverine")
+              new_txt = new_txt.replace("nfsmw_init.h", "xmow_init.h").replace("nfsmw_pch.h", "xmow_pch.h")
+              new_txt = re.sub(r"454107D9", "41560816", new_txt, flags=re.I)
               if new_txt != txt:
                   with open(path, "w", encoding="utf-8") as f:
                       f.write(new_txt)
-                  print(f"[PATCH] Updated strings in {os.path.basename(path)}")
+                  audit.append(f"[PATCH] Updated strings/IDs in ios-app/{bn}")
+              for i, line in enumerate(new_txt.splitlines(), 1):
+                  if "nfsmw" in line.lower() or "454107d9" in line.lower():
+                      audit.append(f"[NOTE] ios-app/{bn}:{i}: {line.strip()}")
 
-          print("[OK] All XMOW workspace files adapted cleanly.")
+          audit.append("[OK] All XMOW workspace files adapted cleanly.")
+          out = "\n".join(audit)
+          print(out)
+          with open("build_logs/ios_app_patch_audit.log", "w", encoding="utf-8") as f:
+              f.write(out + "\n")
           PYEOF
 
-      - name: Cache ReXGlue 0.13.1 iOS runtime libraries
+      - name: Restore cached ReXGlue 0.13.1 iOS runtime libraries
         id: cache-rexglue-ios
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             work/local/rexglue-source/out/ios-arm64
             work/local/rexglue-source/include
             work/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-ios-arm64-xmow-v2-${{ hashFiles('deps/ios-template/runtime-patches/*.patch') }}
+          key: rexglue-0131-ios-arm64-xmow-v4-${{ hashFiles('deps/ios-template/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build ReXGlue 0.13.1 iOS runtime
-        if: steps.cache-rexglue-ios.outputs.cache-hit != 'true'
+        if: ${{ steps.cache-rexglue-ios.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
-          # Клонируем без --shallow-submodules, чтобы не упасть на сабмодулях с закреплёнными старыми коммитами
           git clone --branch v0.13.1 --depth 1 \
             https://github.com/rexglue/rexglue-sdk.git work/local/rexglue-source
           git -C work/local/rexglue-source submodule update --init --recursive --depth 1 -j"$(sysctl -n hw.ncpu)" \
@@ -327,87 +358,43 @@ jobs:
             git -C work/local/rexglue-source apply "$PWD/$patch"
           done
 
-          # Критичные фиксы XMOW (UE3) для ReXGlue 0.13.1:
-          # 1) Монтирование writable cache: (UE3 крашится, если cache: не смонтирован)
-          # 2) XmaContext::StoreContextMerged не перетирает output_buffer_read_offset (убирает заикания/повтор звука XMA2)
+          # Проверяем XMA2 (src/kernel/xma/context.cpp) и VFS (cache:) в ReXGlue 0.13.1
           python3 - << 'PYEOF'
-          import os, re
+          import os
 
-          root = "work/local/rexglue-source/src"
           log = []
 
-          # --- 1. Проверка и патч cache: ---
-          cache_patched = False
-          for dirpath, _, filenames in os.walk(root):
-              for fn in filenames:
-                  if not fn.endswith((".cpp", ".cc")):
-                      continue
-                  p = os.path.join(dirpath, fn)
-                  txt = open(p, encoding="utf-8", errors="ignore").read()
-                  if 'RegisterSymbolicLink("cache:"' in txt:
-                      log.append(f"[OK] cache: already mounted in {p}")
-                      cache_patched = True
-                      break
-                  if "Do NOT register a device for cache:" in txt or ("Harddisk0" in txt and "RegisterSymbolicLink" in txt):
-                      log.append(f"[INFO] Candidate VFS file: {p}")
-                      marker_idx = txt.find("Do NOT register a device for cache:")
-                      if marker_idx == -1:
-                          marker_idx = txt.find("Harddisk0")
-                      ret_idx = txt.find("return true;", marker_idx)
-                      # Ищем имя переменной cache_root и file_system в этом файле
-                      fs_m = re.search(r'\b([a-zA-Z0-9_]*file_system_?)\s*->\s*RegisterSymbolicLink', txt)
-                      cr_m = re.search(r'\b(cache_root_|title_cache_root_|cache_dir_)\b', txt)
-                      has_host = "HostPathDevice" in txt
-                      log.append(f"  fs={fs_m.group(1) if fs_m else None}, cache_var={cr_m.group(1) if cr_m else None}, HostPathDevice={has_host}, ret_idx={ret_idx}")
-                      if ret_idx != -1 and fs_m and cr_m and has_host:
-                          fs_var = fs_m.group(1)
-                          cr_var = cr_m.group(1)
-                          inject = "\n".join([
-                              '',
-                              '  // XMOW (UE3) fix: mount writable cache: device',
-                              f'  if (!{cr_var}.empty()) {{',
-                              '    std::error_code cache_ec;',
-                              f'    const auto abs_cache_root = std::filesystem::absolute({cr_var}, cache_ec);',
-                              '    std::filesystem::create_directories(abs_cache_root, cache_ec);',
-                              '    if (!cache_ec) {',
-                              '      auto cache_host = std::make_unique<rex::filesystem::HostPathDevice>("\\\\Device\\\\Cache", abs_cache_root, false);',
-                              f'      if (cache_host->Initialize() && {fs_var}->RegisterDevice(std::move(cache_host))) {{',
-                              f'        {fs_var}->RegisterSymbolicLink("cache:", "\\\\Device\\\\Cache");',
-                              '      }',
-                              '    }',
-                              '  }',
-                              '',
-                              '  ',
-                          ])
-                          with open(p, "w", encoding="utf-8") as f:
-                              f.write(txt[:ret_idx] + inject + txt[ret_idx:])
-                          log.append(f"[OK] Patched cache: mount in {p}")
-                          cache_patched = True
-                          break
-              if cache_patched:
-                  break
-          if not cache_patched:
-              log.append("[WARN] cache: mount was NOT auto-patched; inspect VFS files above.")
+          # 1. Патч XMA2 из XMOW-nx (только при точном совпадении строки)
+          xma_path = "work/local/rexglue-source/src/kernel/xma/context.cpp"
+          if os.path.isfile(xma_path):
+              txt = open(xma_path, encoding="utf-8", errors="ignore").read()
+              target = "fresh.output_buffer_read_offset = data.output_buffer_read_offset;"
+              if target in txt:
+                  with open(xma_path, "w", encoding="utf-8") as f:
+                      f.write(txt.replace(target, "// XMOW fix: guest owns output_buffer_read_offset", 1))
+                  log.append(f"[OK] Patched XMA2 output_buffer_read_offset in {xma_path}")
+              else:
+                  log.append(f"[INFO] {xma_path}: output_buffer_read_offset already handled or refactored in 0.13.1")
+                  for i, l in enumerate(txt.splitlines(), 1):
+                      if "output_buffer_read_offset" in l:
+                          log.append(f"  L{i}: {l.strip()}")
+          else:
+              log.append(f"[WARN] {xma_path} not found")
 
-          # --- 2. Проверка и патч XmaContext::StoreContextMerged (XMA2 audio fix из XMOW-nx) ---
-          xma_patched = False
-          for dirpath, _, filenames in os.walk(root):
-              for fn in filenames:
-                  if fn != "xma_context.cpp":
-                      continue
-                  p = os.path.join(dirpath, fn)
-                  txt = open(p, encoding="utf-8", errors="ignore").read()
-                  target = "fresh.output_buffer_read_offset = data.output_buffer_read_offset;"
-                  if target in txt:
-                      replacement = "// XMOW fix: guest owns output_buffer_read_offset; do not overwrite snapshot"
-                      with open(p, "w", encoding="utf-8") as f:
-                          f.write(txt.replace(target, replacement, 1))
-                      log.append(f"[OK] Patched XmaContext::StoreContextMerged in {p}")
-                      xma_patched = True
-                  else:
-                      log.append(f"[INFO] {p}: target line not present (likely already fixed in 0.13.1)")
-          if not xma_patched:
-              log.append("[INFO] XmaContext patch skipped or already upstream.")
+          # 2. Инспекция VFS / cache: в ReXGlue 0.13.1
+          for p in [
+              "work/local/rexglue-source/src/kernel/title_runtime.cpp",
+              "work/local/rexglue-source/src/app/title_app.cpp",
+          ]:
+              if not os.path.isfile(p):
+                  continue
+              txt = open(p, encoding="utf-8", errors="ignore").read()
+              hits = []
+              for i, l in enumerate(txt.splitlines(), 1):
+                  if any(k in l.lower() for k in ["cache:", "cache_root", "harddisk", "symlink", "symbolic", "mount", "hostprovider"]):
+                      hits.append(f"  L{i}: {l.rstrip()}")
+              log.append(f"[INFO] VFS lines in {p} ({len(hits)} matches):")
+              log.extend(hits[:40])
 
           out = "\n".join(log)
           print(out)
@@ -436,28 +423,44 @@ jobs:
             rexapu-sdl3 rexhid-sdl3 rexui-sdl3 \
             2>&1 | tee build_logs/rexglue_build.log
 
-          # Страховка: гарантируем, что все собранные .dylib лежат в work/local/rexglue-source/out/ios-arm64/
           mkdir -p work/local/rexglue-source/out/ios-arm64
           if [ ! -f work/local/rexglue-source/out/ios-arm64/librexbase.dylib ]; then
-            echo "[INFO] Staging built dylibs into out/ios-arm64/..."
             find work/local/rexglue-source/out/build/ios-arm64 -name "*.dylib" -exec cp -a {} work/local/rexglue-source/out/ios-arm64/ \;
           fi
           ls -lh work/local/rexglue-source/out/ios-arm64/
 
-      - name: Cache XeniOS Metal driver (librexgpu-xenos-metal.dylib)
+      - name: Save ReXGlue 0.13.1 iOS runtime cache immediately
+        if: ${{ steps.cache-rexglue-ios.outputs.cache-hit != 'true' && success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            work/local/rexglue-source/out/ios-arm64
+            work/local/rexglue-source/include
+            work/local/rexglue-source/thirdparty/sdl3/include
+          key: rexglue-0131-ios-arm64-xmow-v4-${{ hashFiles('deps/ios-template/runtime-patches/*.patch') }}
+
+      - name: Restore cached XeniOS Metal driver
         if: ${{ github.event.inputs.gpu_backend == 'metal_and_vulkan' }}
         id: cache-metal-driver
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: work/local/xenios-gpu/ios
-          key: xenios-0761cac-metal-driver-ios26-v2-${{ hashFiles('deps/ios-template/metal-driver/**') }}
+          key: xenios-0761cac-metal-driver-ios26-v4-${{ hashFiles('deps/ios-template/metal-driver/**') }}
 
-      - name: Install Metal Toolchain (for XeniOS direct Metal driver)
+      - name: Ensure Metal Toolchain is available
         if: ${{ github.event.inputs.gpu_backend == 'metal_and_vulkan' && steps.cache-metal-driver.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
+          if xcrun -sdk iphoneos metal --version 2>&1 | tee build_logs/metal_toolchain.log && \
+             xcrun -sdk macosx metal --version 2>&1 | tee -a build_logs/metal_toolchain.log; then
+            echo "[OK] Metal Toolchain уже установлен на раннере."
+            exit 0
+          fi
+
           for attempt in 1 2 3 4 5; do
-            if sudo xcodebuild -downloadComponent MetalToolchain; then
+            if sudo xcodebuild -downloadComponent MetalToolchain 2>&1 | tee -a build_logs/metal_toolchain.log && \
+               xcrun -sdk iphoneos metal --version 2>&1 | tee -a build_logs/metal_toolchain.log; then
               exit 0
             fi
             if [ $attempt -lt 5 ]; then
@@ -471,25 +474,47 @@ jobs:
 
       - name: Build XeniOS iOS libraries & librexgpu-xenos-metal.dylib
         if: ${{ github.event.inputs.gpu_backend == 'metal_and_vulkan' && steps.cache-metal-driver.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          # Быстрый shallow fetch ровно нужного коммита XeniOS (0761cac) без скачивания всей истории
+          # Резолвим полный 40-символьный SHA для 0761cac через GitHub API (git fetch не принимает 7-символьный хэш)
+          FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/xenios-jp/XeniOS/commits/0761cac" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))")
+          echo "Resolved XeniOS 0761cac -> $FULL_SHA" | tee build_logs/xenios_setup.log
+
           mkdir -p deps/XeniOS
-          git -C deps/XeniOS init
-          git -C deps/XeniOS remote add origin https://github.com/xenios-jp/XeniOS.git
-          git -C deps/XeniOS fetch --depth 1 origin 0761cac
-          git -C deps/XeniOS checkout FETCH_HEAD
+          if [ ${#FULL_SHA} -eq 40 ]; then
+            git -C deps/XeniOS init
+            git -C deps/XeniOS remote add origin https://github.com/xenios-jp/XeniOS.git
+            git -C deps/XeniOS fetch --depth 1 origin "$FULL_SHA" 2>&1 | tee -a build_logs/xenios_setup.log
+            git -C deps/XeniOS checkout FETCH_HEAD 2>&1 | tee -a build_logs/xenios_setup.log
+          else
+            echo "Fallback: full clone of XeniOS..." | tee -a build_logs/xenios_setup.log
+            rm -rf deps/XeniOS
+            git clone https://github.com/xenios-jp/XeniOS.git deps/XeniOS 2>&1 | tee -a build_logs/xenios_setup.log
+            git -C deps/XeniOS checkout 0761cac 2>&1 | tee -a build_logs/xenios_setup.log
+          fi
 
           (
             cd deps/XeniOS
-            ./xenia-build.py slang
-            git submodule update --init --depth=1 -j"$(sysctl -n hw.ncpu)" \
-              $(grep -oE 'path = .+' .gitmodules | sed 's/path = //' \
-                | grep -Ev '^(third_party/DirectXShaderCompiler|third_party/mesa)$')
-            git submodule update --init --recursive --depth=1 \
-              -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets
-            ./xenia-build.py fetchdata || true
+            python3 ./xenia-build.py slang 2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_setup.log"
+
+            SUBMODS=$(grep -oE 'path = .+' .gitmodules | sed 's/path = //; s/[[:space:]]*$//' \
+              | grep -Ev '^(third_party/DirectXShaderCompiler|third_party/mesa)$')
+            git submodule update --init --depth=1 -j"$(sysctl -n hw.ncpu)" $SUBMODS \
+              2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_setup.log" \
+              || git submodule update --init -j"$(sysctl -n hw.ncpu)" $SUBMODS \
+                2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_setup.log"
+
+            git submodule update --init --recursive --depth=1 -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets \
+              2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_setup.log" \
+              || git submodule update --init --recursive -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets \
+                2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_setup.log"
+
+            python3 ./xenia-build.py fetchdata 2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_setup.log" || true
 
             # 1. Хостовый компилятор шейдеров xenia-shader-cc
             cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -497,12 +522,14 @@ jobs:
             cmake --build build-host --target xenia-shader-cc --parallel "$(sysctl -n hw.ncpu)" \
               2>&1 | tee "$GITHUB_WORKSPACE/build_logs/xenios_host_build.log"
             XENIA_SHADER_CC=$(find "$PWD/build-host" -type f -name "xenia-shader-cc" -perm -u+x | head -n 1)
-            echo "Built xenia-shader-cc: $XENIA_SHADER_CC"
+            test -n "$XENIA_SHADER_CC"
+            echo "Built xenia-shader-cc: $XENIA_SHADER_CC" | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_setup.log"
 
             # 2. Конфигурация XeniOS для iOS (Single-config Ninja Release — как требует metal-driver/build-ios.sh)
             mkdir -p build/data_repos/game-compatibility
             cmake -S . -B build-ios -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
               -DCMAKE_SYSTEM_NAME=iOS \
               -DCMAKE_OSX_SYSROOT=iphoneos \
               -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -512,34 +539,47 @@ jobs:
               -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC" \
               2>&1 | tee "$GITHUB_WORKSPACE/build_logs/xenios_ios_cmake.log"
 
-            # Генерируем version.h на случай, если его не создал CMake
             python3 -c "import runpy; m=runpy.run_path('xenia-build.py'); m.get('generate_version_h', lambda *a: None)('build-ios')" || true
 
-            # Собираем базовые таргеты (они автоматически тянут все транзитивные third_party .a библиотеки)
+            # Собираем базовые таргеты (они тянут транзитивные .a библиотеки)
             cmake --build build-ios --parallel "$(sysctl -n hw.ncpu)" --target \
               xenia-gpu xenia-ui-metal xenia-ui xenia-base \
               2>&1 | tee "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
 
-            # Проверяем все 11 .a библиотек, которые линкует metal-driver/build-ios.sh; если какой-то не хватает — дособираем по точному имени из Ninja
+            # Проверяем все 11 .a библиотек из metal-driver/build-ios.sh; недостающие ищем по имени цели в Ninja
+            mkdir -p build-ios/obj/iOS
             NEEDED_LIBS="libxenia-ui-metal.a libxenia-ui.a libxenia-base.a libspirv2air.a libairbc.a libmtlb.a libglslang-spirv.a libfmt.a libsnappy.a libxxhash.a libzlib-ng.a"
             MISSING_TARGETS=""
             for lib in $NEEDED_LIBS; do
               if [ ! -f "build-ios/obj/iOS/$lib" ]; then
-                TGT=$(ninja -C build-ios -t targets all | awk -F: -v l="obj/iOS/$lib" '$1 == l {print $1; exit}')
-                if [ -n "$TGT" ]; then
-                  MISSING_TARGETS="$MISSING_TARGETS $TGT"
+                FOUND_BUILT=$(find build-ios -type f -name "$lib" | head -n 1 || true)
+                if [ -n "$FOUND_BUILT" ]; then
+                  cp -a "$FOUND_BUILT" "build-ios/obj/iOS/$lib"
                 else
-                  echo "::warning::Библиотека build-ios/obj/iOS/$lib не найдена в Ninja targets!"
+                  TGT=$(ninja -C build-ios -t targets all | awk -F: -v l="$lib" '$1 ~ "(^|/)" l "$" {print $1; exit}')
+                  if [ -n "$TGT" ]; then
+                    MISSING_TARGETS="$MISSING_TARGETS $TGT"
+                  else
+                    echo "::warning::Библиотека $lib не найдена в Ninja targets!" | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
+                  fi
                 fi
               fi
             done
             if [ -n "$MISSING_TARGETS" ]; then
-              echo "Building remaining required archives:$MISSING_TARGETS"
+              echo "Building remaining required archives:$MISSING_TARGETS" | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
               ninja -C build-ios -j"$(sysctl -n hw.ncpu)" $MISSING_TARGETS \
                 2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
+              for lib in $NEEDED_LIBS; do
+                if [ ! -f "build-ios/obj/iOS/$lib" ]; then
+                  FOUND_BUILT=$(find build-ios -type f -name "$lib" | head -n 1 || true)
+                  if [ -n "$FOUND_BUILT" ]; then
+                    cp -a "$FOUND_BUILT" "build-ios/obj/iOS/$lib"
+                  fi
+                fi
+              done
             fi
 
-            ls -lh build-ios/obj/iOS/
+            ls -lh build-ios/obj/iOS/ 2>&1 | tee -a "$GITHUB_WORKSPACE/build_logs/xenios_ios_build.log"
           )
 
           # 3. Собираем librexgpu-xenos-metal.dylib через скрипт из шаблона
@@ -550,19 +590,28 @@ jobs:
             sh work/metal-driver/build-ios.sh \
             2>&1 | tee build_logs/metal_driver_build.log
 
+          test -f work/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
           ls -lh work/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+
+      - name: Save XeniOS Metal driver cache immediately
+        if: ${{ github.event.inputs.gpu_backend == 'metal_and_vulkan' && steps.cache-metal-driver.outputs.cache-hit != 'true' && success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: work/local/xenios-gpu/ios
+          key: xenios-0761cac-metal-driver-ios26-v4-${{ hashFiles('deps/ios-template/metal-driver/**') }}
 
       - name: Configure & build XMOW iOS app (Wolverine)
         env:
-          # Обязательно для корректной работы ccache с Clang PCH (xmow_pch.h)
           CCACHE_SLOPPINESS: "pch_defines,time_macros,include_file_mtime,include_file_ctime"
           CCACHE_MAXSIZE: "4G"
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
-          if [ "${{ github.event.inputs.gpu_backend }}" = "metal_and_vulkan" ] && \
-             [ -f "$PWD/work/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib" ]; then
-            EXTRA_ARGS+=("-DXMOW_METAL_DRIVER=$PWD/work/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib")
+          if [ "${{ github.event.inputs.gpu_backend }}" = "metal_and_vulkan" ]; then
+            METAL_DYLIB="$PWD/work/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
+            test -f "$METAL_DYLIB"
+            EXTRA_ARGS+=("-DXMOW_METAL_DRIVER=$METAL_DYLIB")
           fi
 
           cmake -S work/ios-app -B work/local/build-ios -G Ninja \
@@ -579,7 +628,6 @@ jobs:
             "${EXTRA_ARGS[@]}" \
             2>&1 | tee build_logs/ios_app_cmake.log
 
-          # Ограничиваем потоки до min(ncpu, 4), чтобы 536 файлов UE3 не выжрали RAM раннера
           NCPU=$(sysctl -n hw.ncpu)
           JOBS=$(( NCPU > 4 ? 4 : NCPU ))
           echo "Building xmow.app with $JOBS parallel jobs..."
@@ -620,6 +668,7 @@ jobs:
             dist/Wolverine.entitlements
             build_logs/codegen.log
             build_logs/vfs_cache_patch.log
+            build_logs/ios_app_patch_audit.log
           retention-days: 7
 
       - name: Upload diagnostic logs on failure
