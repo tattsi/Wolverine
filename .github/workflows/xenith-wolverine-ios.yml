@@ -44,9 +44,19 @@ jobs:
           df -h
 
       - name: Install build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
-          brew install cmake ninja
+          NEED_BREW=()
+          command -v cmake >/dev/null 2>&1 || NEED_BREW+=(cmake)
+          command -v ninja >/dev/null 2>&1 || NEED_BREW+=(ninja)
+          if [ ${#NEED_BREW[@]} -gt 0 ]; then
+            brew install "${NEED_BREW[@]}"
+          fi
+          cmake --version
+          ninja --version
 
       - name: Clone Xenith (sparse core) & WolverineiOS
         run: |
@@ -63,7 +73,7 @@ jobs:
       - name: Locate default.xex in repo
         run: |
           set -euo pipefail
-          FOUND_XEX=$(find . -maxdepth 3 -iname "default.xex" -not -path "./workspace/*" -not -path "./deps/*" | head -n 1)
+          FOUND_XEX=$(find . -maxdepth 3 -iname "default.xex" -not -path "./workspace/*" -not -path "./deps/*" -print -quit)
           if [ -z "$FOUND_XEX" ]; then
             echo "::error::default.xex не найден в корне репозитория!"
             exit 1
@@ -72,27 +82,23 @@ jobs:
           cp "$FOUND_XEX" workspace/x-men-origins-wolverine/local/input/default.xex
           shasum -a 256 workspace/x-men-origins-wolverine/local/input/default.xex | tee build_logs/xex_sha256.txt
 
-      - name: Download ReXGlue 0.13.1 macOS SDK & MoltenVK 1.4.2 iOS
+      - name: Download ReXGlue 0.13.1 macOS SDK
         run: |
           set -euo pipefail
-          mkdir -p deps/rexglue-sdk deps/moltenvk
+          mkdir -p deps/rexglue-sdk
 
-          curl -fSL "https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/rexglue-sdk-0.13.1-mac-arm64.zip"             -o deps/rexglue-sdk.zip
+          curl -fSL "https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/rexglue-sdk-0.13.1-mac-arm64.zip" \
+            -o deps/rexglue-sdk.zip
           unzip -q deps/rexglue-sdk.zip -d deps/rexglue-sdk
+          rm -f deps/rexglue-sdk.zip
 
-          REXGLUE_BIN=$(find "$PWD/deps/rexglue-sdk" -type f -name "rexglue" | head -n 1)
+          REXGLUE_BIN=$(find "$PWD/deps/rexglue-sdk" -type f -name "rexglue" -print -quit)
+          test -n "$REXGLUE_BIN"
           REXGLUE_SDK_ROOT=$(dirname "$(dirname "$REXGLUE_BIN")")
           chmod +x "$REXGLUE_BIN"
           test -f "$REXGLUE_SDK_ROOT/include/rex/ppc/context.h"
           echo "REXGLUE_BIN=$REXGLUE_BIN" >> "$GITHUB_ENV"
           echo "REXGLUE_SDK_ROOT=$REXGLUE_SDK_ROOT" >> "$GITHUB_ENV"
-
-          curl -fSL "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar"             -o deps/MoltenVK-ios.tar
-          tar -xf deps/MoltenVK-ios.tar -C deps/moltenvk
-
-          MOLTENVK_IOS=$(find "$PWD/deps/moltenvk" -path "*/ios-arm64/libMoltenVK.a" | head -n 1)
-          test -n "$MOLTENVK_IOS"
-          echo "MOLTENVK_IOS=$MOLTENVK_IOS" >> "$GITHUB_ENV"
 
       - name: Run ReXGlue 0.13.1 codegen for WolverineiOS & patch Xenith for LiveContainer
         run: |
@@ -225,9 +231,19 @@ jobs:
         if: ${{ steps.cache-rexglue-wolverine.outputs.cache-hit != 'true' }}
         run: |
           set -euo pipefail
+          mkdir -p deps/moltenvk
+          curl -fSL "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar" \
+            -o deps/MoltenVK-ios.tar
+          tar -xf deps/MoltenVK-ios.tar -C deps/moltenvk
+          rm -f deps/MoltenVK-ios.tar
+
+          MOLTENVK_IOS=$(find "$PWD/deps/moltenvk" -path "*/ios-arm64/libMoltenVK.a" -print -quit)
+          test -n "$MOLTENVK_IOS"
+
           REX_SRC="workspace/x-men-origins-wolverine/local/rexglue-source"
           git clone --branch v0.13.1 --depth 1 https://github.com/rexglue/rexglue-sdk.git "$REX_SRC"
-          git -C "$REX_SRC" submodule update --init --recursive --depth 1 -j"$(sysctl -n hw.ncpu)"             || git -C "$REX_SRC" submodule update --init --recursive -j"$(sysctl -n hw.ncpu)"
+          git -C "$REX_SRC" submodule update --init --recursive --depth 1 -j"$(sysctl -n hw.ncpu)" \
+            || git -C "$REX_SRC" submodule update --init --recursive -j"$(sysctl -n hw.ncpu)"
 
           for patch in workspace/x-men-origins-wolverine/runtime-patches/*.patch; do
             echo "Applying $(basename "$patch")..."
@@ -280,14 +296,36 @@ jobs:
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          cmake -S "$REX_SRC" -B "$REX_SRC/out/build/ios-arm64" -G Ninja             -DCMAKE_SYSTEM_NAME=iOS             -DCMAKE_OSX_SYSROOT=iphoneos             -DCMAKE_OSX_ARCHITECTURES=arm64             -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY             -DCMAKE_MACOSX_BUNDLE=OFF             -DCMAKE_BUILD_TYPE=Release             -DREXGLUE_BUILD_TESTS=OFF             -DREXGLUE_ENABLE_TRACY=OFF             -DIconv_IS_BUILT_IN=OFF             -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd"             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path"             -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS"             2>&1 | tee build_logs/rexglue_cmake.log
+          cmake -S "$REX_SRC" -B "$REX_SRC/out/build/ios-arm64" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_MACOSX_BUNDLE=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_BUILD_TESTS=OFF \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DIconv_IS_BUILT_IN=OFF \
+            -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path" \
+            -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
+            2>&1 | tee build_logs/rexglue_cmake.log
 
-          cmake --build "$REX_SRC/out/build/ios-arm64" --parallel "$(sysctl -n hw.ncpu)" --target             rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan             rexapu-sdl3 rexhid-sdl3 rexui-sdl3             2>&1 | tee build_logs/rexglue_build.log
+          cmake --build "$REX_SRC/out/build/ios-arm64" --parallel "$(sysctl -n hw.ncpu)" --target \
+            rexapp rexxam rexxbdm rexfilesystem rexapu rexhid rexui rexgpu-xenos-vulkan \
+            rexapu-sdl3 rexhid-sdl3 rexui-sdl3 \
+            2>&1 | tee build_logs/rexglue_build.log
 
           mkdir -p "$REX_SRC/out/ios-arm64"
           if [ ! -f "$REX_SRC/out/ios-arm64/librexbase.dylib" ]; then
             find "$REX_SRC/out/build/ios-arm64" -name "*.dylib" -exec cp -a {} "$REX_SRC/out/ios-arm64/" \;
           fi
+          test -f "$REX_SRC/out/ios-arm64/librexbase.dylib"
+
+          # Освобождаем место на диске после сборки ReXGlue
+          rm -rf "$REX_SRC/out/build" "$REX_SRC/.git" deps/moltenvk
+          df -h
 
       - name: Save ReXGlue 0.13.1 iOS runtime cache
         if: ${{ steps.cache-rexglue-wolverine.outputs.cache-hit != 'true' && success() }}
@@ -324,7 +362,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN"             "https://api.github.com/repos/xenios-jp/XeniOS/commits/0761cac"             | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))")
+          FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/xenios-jp/XeniOS/commits/0761cac" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))")
 
           mkdir -p deps/XeniOS
           if [ ${#FULL_SHA} -eq 40 ]; then
@@ -347,18 +387,30 @@ jobs:
           (
             cd deps/XeniOS
             python3 ./xenia-build.py slang
-            SUBMODS=$(grep -oE 'path = .+' .gitmodules | sed 's/path = //; s/[[:space:]]*$//'               | grep -Ev '^(third_party/DirectXShaderCompiler|third_party/mesa)$')
-            git submodule update --init --depth=1 -j"$(sysctl -n hw.ncpu)" $SUBMODS               || git submodule update --init -j"$(sysctl -n hw.ncpu)" $SUBMODS
-            git submodule update --init --recursive --depth=1 -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets               || git submodule update --init --recursive -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets
+            SUBMODS=$(grep -oE 'path = .+' .gitmodules | sed 's/path = //; s/[[:space:]]*$//' \
+              | grep -Ev '^(third_party/DirectXShaderCompiler|third_party/mesa)$')
+            git submodule update --init --depth=1 -j"$(sysctl -n hw.ncpu)" $SUBMODS \
+              || git submodule update --init -j"$(sysctl -n hw.ncpu)" $SUBMODS
+            git submodule update --init --recursive --depth=1 -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets \
+              || git submodule update --init --recursive -j"$(sysctl -n hw.ncpu)" third_party/wxWidgets
             python3 ./xenia-build.py fetchdata || true
 
             cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
             cmake --build build-host --target xenia-shader-cc --parallel "$(sysctl -n hw.ncpu)"
-            XENIA_SHADER_CC=$(find "$PWD/build-host" -type f -name "xenia-shader-cc" -perm -u+x | head -n 1)
+            XENIA_SHADER_CC=$(find "$PWD/build-host" -type f -name "xenia-shader-cc" -perm -u+x -print -quit)
             test -n "$XENIA_SHADER_CC"
 
             mkdir -p build/data_repos/game-compatibility
-            cmake -S . -B build-ios -G Ninja               -DCMAKE_BUILD_TYPE=Release               -DCMAKE_EXPORT_COMPILE_COMMANDS=ON               -DCMAKE_SYSTEM_NAME=iOS               -DCMAKE_OSX_SYSROOT=iphoneos               -DCMAKE_OSX_ARCHITECTURES=arm64               -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0               -DXENIA_BUILD_IOS_TRACE_APP=OFF               -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility"               -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC"
+            cmake -S . -B build-ios -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DCMAKE_SYSTEM_NAME=iOS \
+              -DCMAKE_OSX_SYSROOT=iphoneos \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+              -DXENIA_BUILD_IOS_TRACE_APP=OFF \
+              -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
+              -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC"
             python3 -c "import runpy; m=runpy.run_path('xenia-build.py'); m.get('generate_version_h', lambda *a: None)('build-ios')" || true
           )
 
@@ -418,9 +470,18 @@ jobs:
                           shutil.copy2(built, dst)
           PYEOF
 
-          XENIOS_SOURCE="$PWD/deps/XeniOS"           XENIOS_BUILD="$PWD/deps/XeniOS/build-ios"           REXGLUE_SDK="$REXGLUE_SDK_ROOT"           REXGLUE_SOURCE="$PWD/workspace/x-men-origins-wolverine/local/rexglue-source"             bash -eo pipefail workspace/xenith/metal-driver/build-ios.sh             2>&1 | tee build_logs/metal_driver_build.log
+          XENIOS_SOURCE="$PWD/deps/XeniOS" \
+          XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
+          REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
+          REXGLUE_SOURCE="$PWD/workspace/x-men-origins-wolverine/local/rexglue-source" \
+            bash -eo pipefail workspace/xenith/metal-driver/build-ios.sh \
+            2>&1 | tee build_logs/metal_driver_build.log
 
           test -f workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
+
+          # Удаляем исходники и билды XeniOS после сборки dylib — освобождает несколько гигабайт перед сборкой Росомахи
+          rm -rf deps/XeniOS
+          df -h
 
       - name: Save Xenith XeniOS Metal driver cache
         if: ${{ steps.cache-xenith-metal.outputs.cache-hit != 'true' && success() }}
@@ -437,7 +498,17 @@ jobs:
           METAL_DYLIB="$PWD/workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib"
           test -f "$METAL_DYLIB"
 
-          cmake -S "$W_DIR/ios-app" -B "$W_DIR/local/build-ios" -G Ninja             -DCMAKE_SYSTEM_NAME=iOS             -DCMAKE_OSX_SYSROOT=iphoneos             -DCMAKE_OSX_ARCHITECTURES=arm64             -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0             -DCMAKE_BUILD_TYPE=Release             -DREXGLUE_RECOMP_OPTIMIZATION="${{ github.event.inputs.recomp_opt }}"             -DREXGLUE_SDK="$REXGLUE_SDK_ROOT"             -DREXGLUE_IOS_SOURCE="$W_DIR/local/rexglue-source"             -DWOLVERINE_METAL_DRIVER="$METAL_DYLIB"             2>&1 | tee build_logs/wolverine_cmake.log
+          cmake -S "$W_DIR/ios-app" -B "$W_DIR/local/build-ios" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_RECOMP_OPTIMIZATION="${{ github.event.inputs.recomp_opt }}" \
+            -DREXGLUE_SDK="$REXGLUE_SDK_ROOT" \
+            -DREXGLUE_IOS_SOURCE="$W_DIR/local/rexglue-source" \
+            -DWOLVERINE_METAL_DRIVER="$METAL_DYLIB" \
+            2>&1 | tee build_logs/wolverine_cmake.log
 
           NCPU=$(sysctl -n hw.ncpu)
           if [ "${{ github.event.inputs.recomp_opt }}" = "O2" ]; then
@@ -446,7 +517,9 @@ jobs:
             JOBS=$(( NCPU > 3 ? 3 : NCPU ))
           fi
           echo "Building WolverineiOS with $JOBS parallel jobs..."
-          cmake --build "$W_DIR/local/build-ios" --parallel "$JOBS"             2>&1 | tee build_logs/wolverine_build.log
+          cmake --build "$W_DIR/local/build-ios" --parallel "$JOBS" \
+            2>&1 | tee build_logs/wolverine_build.log
+          df -h
 
       - name: Stage & build Xenith iOS app (with Wolverine inside)
         run: |
@@ -457,14 +530,28 @@ jobs:
 
           python3 "$X_DIR/tools/prepare.py" 2>&1 | tee build_logs/xenith_prepare.log
 
-          cmake -S "$X_DIR/ios-app" -B "$X_DIR/local/build-ios" -G Ninja             -DCMAKE_SYSTEM_NAME=iOS             -DCMAKE_OSX_SYSROOT=iphoneos             -DCMAKE_OSX_ARCHITECTURES=arm64             -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0             -DCMAKE_BUILD_TYPE=Release             -DREXGLUE_SDK="$REXGLUE_SDK_ROOT"             -DREXGLUE_IOS_SOURCE="$REX_SRC"             -DXENITH_METAL_DRIVER="$METAL_DYLIB"             2>&1 | tee build_logs/xenith_cmake.log
+          cmake -S "$X_DIR/ios-app" -B "$X_DIR/local/build-ios" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXGLUE_SDK="$REXGLUE_SDK_ROOT" \
+            -DREXGLUE_IOS_SOURCE="$REX_SRC" \
+            -DXENITH_METAL_DRIVER="$METAL_DYLIB" \
+            2>&1 | tee build_logs/xenith_cmake.log
 
-          cmake --build "$X_DIR/local/build-ios" --parallel "$(sysctl -n hw.ncpu)"             2>&1 | tee build_logs/xenith_build.log
+          cmake --build "$X_DIR/local/build-ios" --parallel "$(sysctl -n hw.ncpu)" \
+            2>&1 | tee build_logs/xenith_build.log
+
+          # Освобождаем промежуточные .o файлы Росомахи перед упаковкой IPA
+          rm -rf workspace/x-men-origins-wolverine/local/build-ios
+          df -h
 
       - name: Package unsigned Xenith-Wolverine-iOS.ipa (with LiveContainer RPATH fix)
         run: |
           set -euo pipefail
-          APP_BUNDLE=$(find workspace/xenith/local/build-ios -maxdepth 2 -type d -name "xenith.app" | head -n 1)
+          APP_BUNDLE=$(find workspace/xenith/local/build-ios -maxdepth 2 -type d -name "xenith.app" -print -quit)
           if [ -z "$APP_BUNDLE" ]; then
             echo "::error::xenith.app не найден!"
             find workspace/xenith/local/build-ios -maxdepth 2
