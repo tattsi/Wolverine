@@ -1,0 +1,206 @@
+name: XMOW iOS Port (ReXGlue + XeniOS Metal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Этап: stage1b_codegen_probe (тест codegen 0.13.1 + сбор файлов шаблона)"
+        required: true
+        default: "stage1b_codegen_probe"
+        type: choice
+        options:
+          - stage1b_codegen_probe
+      ios_template_repo:
+        description: "Репа-донор из ibuhs/NativeiOSPorts"
+        required: true
+        default: "ibuhs/NFSMWiOS"
+        type: string
+      rexglue_version:
+        description: "Версия ReXGlue SDK"
+        required: true
+        default: "v0.13.1"
+        type: string
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Clone XMOW-nx and iOS template repo
+        run: |
+          git clone --depth 1 https://github.com/ramonDias07/XMOW-nx.git deps/XMOW-nx
+          git clone --depth 1 "https://github.com/${{ github.event.inputs.ios_template_repo }}.git" deps/ios-template
+
+      - name: Locate default.xex in repo
+        run: |
+          mkdir -p local_game probe2_out
+          FOUND_XEX=$(find . -maxdepth 3 -iname "default.xex" -not -path "./deps/*" -not -path "./local_game/*" | head -n 1)
+          if [ -z "$FOUND_XEX" ]; then
+            echo "ERROR: default.xex не найден в репе!"
+            exit 1
+          fi
+          cp "$FOUND_XEX" local_game/default.xex
+          shasum -a 256 local_game/default.xex | tee probe2_out/xex_sha256.txt
+
+      - name: Collect iOS template sources, XMOW patches & XeniOS build recipe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p probe2_out/ios_app probe2_out/xmow_src probe2_out/xenios
+
+          # Ключевые файлы iOS-шаблона (для замены NFSMW -> XMOW)
+          for f in ios-app/main.mm ios-app/guest_hooks.mm ios-app/Info.plist.in ios-app/App.entitlements \
+                   ios-app/game_settings.h ios-app/shader_store_seed.h ios-cpu/CMakeLists.txt \
+                   game_fixes.cpp renderer_options.h; do
+            if [ -f "deps/ios-template/$f" ]; then
+              cp "deps/ios-template/$f" "probe2_out/ios_app/$(echo "$f" | tr '/' '_')"
+            fi
+          done
+
+          # Игровые патчи из XMOW-nx (чтобы понять, что критично для UE3)
+          for f in app/src/xmow_game_patches.cpp app/src/xmow_perf_hooks.cpp app/src/gow2_guards.cpp; do
+            if [ -f "deps/XMOW-nx/$f" ]; then
+              cp "deps/XMOW-nx/$f" "probe2_out/xmow_src/$(basename "$f")"
+            fi
+          done
+
+          # Проверяем SetupVfs (cache:) в ReXGlue v0.13.1
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://raw.githubusercontent.com/rexglue/rexglue-sdk/v0.13.1/src/system/runtime.cpp" \
+            | grep -n -C 15 -i "cache:" > probe2_out/rexglue_0131_cache_check.txt || true
+
+          # Смотрим, как собирается XeniOS на коммите 0761cac под iOS
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/xenios-jp/XeniOS/contents/?ref=0761cac" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(x.get('name','') for x in d) if isinstance(d,list) else d)" \
+            > probe2_out/xenios/root_files.txt || true
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://raw.githubusercontent.com/xenios-jp/XeniOS/0761cac/README.md" \
+            -o probe2_out/xenios/README.md || true
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/xenios-jp/XeniOS/contents/.github/workflows?ref=0761cac" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(x.get('download_url','') for x in d) if isinstance(d,list) else d)" \
+            > probe2_out/xenios/workflow_urls.txt || true
+          while read -r wurl; do
+            [ -n "$wurl" ] || continue
+            curl -sSL -H "Authorization: Bearer $GH_TOKEN" "$wurl" -o "probe2_out/xenios/$(basename "$wurl")" || true
+          done < probe2_out/xenios/workflow_urls.txt
+
+          # Проверяем точные имена ассетов в релизах ReXGlue v0.13.1 и MoltenVK v1.4.2
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/rexglue/rexglue-sdk/releases/tags/${{ github.event.inputs.rexglue_version }}" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(a['name'] + ' -> ' + a['browser_download_url'] for a in d.get('assets',[])))" \
+            > probe2_out/rexglue_release_assets.txt
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/KhronosGroup/MoltenVK/releases/tags/v1.4.2" \
+            | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(a['name'] + ' -> ' + a['browser_download_url'] for a in d.get('assets',[])))" \
+            > probe2_out/moltenvk_release_assets.txt
+
+          cat probe2_out/rexglue_release_assets.txt
+          cat probe2_out/moltenvk_release_assets.txt
+
+      - name: Fetch ReXGlue 0.13.1 macOS SDK & run real XMOW codegen test
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p deps/rexglue-sdk codegen_work/input codegen_work/templates
+          cp local_game/default.xex codegen_work/input/default.xex
+          cp -R deps/ios-template/templates/* codegen_work/templates/ 2>/dev/null || true
+
+          ASSET_URL=$(python3 - << 'PYEOF'
+          lines = open("probe2_out/rexglue_release_assets.txt", encoding="utf-8").read().splitlines()
+          url = ""
+          for l in lines:
+              if " -> " not in l:
+                  continue
+              name, u = l.split(" -> ", 1)
+              nl = name.lower()
+              if ("mac" in nl or "darwin" in nl or "osx" in nl) and ("arm64" in nl or "aarch64" in nl or "universal" in nl or "sdk" in nl):
+                  url = u
+                  break
+          if not url:
+              for l in lines:
+                  if " -> " in l and any(k in l.lower() for k in ("mac", "darwin", "osx")):
+                      url = l.split(" -> ", 1)[1]
+                      break
+          print(url)
+          PYEOF
+          )
+
+          echo "Selected ReXGlue asset: $ASSET_URL" | tee probe2_out/codegen_test.log
+          if [ -z "$ASSET_URL" ]; then
+            echo "ERROR: Не найден macOS-ассет ReXGlue — смотри probe2_out/rexglue_release_assets.txt" | tee -a probe2_out/codegen_test.log
+            exit 0
+          fi
+
+          curl -fSL "$ASSET_URL" -o deps/rexglue-sdk.archive
+          tar -xf deps/rexglue-sdk.archive -C deps/rexglue-sdk 2>/dev/null || unzip -q deps/rexglue-sdk.archive -d deps/rexglue-sdk
+
+          REXGLUE_BIN=$(find deps/rexglue-sdk -type f -name "rexglue" | head -n 1)
+          echo "Found rexglue binary: $REXGLUE_BIN" | tee -a probe2_out/codegen_test.log
+          chmod +x "$REXGLUE_BIN"
+          export REXGLUE_BIN
+
+          # Собираем чистый манифест xmow_manifest.toml + xmow_config.toml под ReXGlue 0.13.1
+          python3 - << 'PYEOF'
+          import glob, os, re, subprocess
+
+          raw_cfg = open("deps/XMOW-nx/app/codegen/xmow_config.toml", encoding="utf-8").read()
+          clean_cfg = re.sub(r",\s*share_registers\s*=\s*true", "", raw_cfg)
+          clean_cfg_body = re.sub(r"^\s*(setjmp_address|longjmp_address)\s*=.*$", "", clean_cfg, flags=re.M)
+
+          with open("codegen_work/xmow_config.toml", "w", encoding="utf-8") as f:
+              f.write(clean_cfg_body)
+
+          manifest_lines = [
+              'template_dir = "templates"',
+              '',
+              '[project]',
+              'name = "xmow"',
+              'sdk_version = "0.13.1"',
+              'game_root = "input"',
+              '',
+              '[entrypoint]',
+              'file_path = "input/default.xex"',
+              'out_directory_path = "generated/default"',
+              'setjmp_address = 0x82E98B20',
+              'longjmp_address = 0x82E98800',
+              'includes = [',
+              '  "xmow_config.toml",',
+              ']',
+              '',
+          ]
+          with open("codegen_work/xmow_manifest.toml", "w", encoding="utf-8") as f:
+              f.write("\n".join(manifest_lines))
+
+          rexglue_bin = os.path.abspath(os.environ["REXGLUE_BIN"])
+          res = subprocess.run([rexglue_bin, "codegen", "xmow_manifest.toml"], cwd="codegen_work", capture_output=True, text=True)
+
+          log = []
+          log.append(f"Return code: {res.returncode}")
+          log.append("=== STDOUT ===")
+          log.append(res.stdout[-20000:])
+          log.append("=== STDERR ===")
+          log.append(res.stderr[-20000:])
+
+          gen_files = sorted(glob.glob("codegen_work/generated/default/*"))
+          log.append(f"=== Generated files: {len(gen_files)} ===")
+          for p in gen_files[:30]:
+              log.append(f"  {os.path.basename(p)} ({os.path.getsize(p)} bytes)")
+
+          out_txt = "\n".join(log)
+          with open("probe2_out/codegen_test.log", "a", encoding="utf-8") as f:
+              f.write("\n" + out_txt)
+          print(out_txt[-4000:])
+          PYEOF
+
+      - name: Upload Stage 1B probe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmow-stage1b-probe
+          path: probe2_out/
+          retention-days: 3
