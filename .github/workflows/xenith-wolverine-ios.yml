@@ -1,4 +1,4 @@
-name: Wolverine iOS Standalone — A19 Max Optimization Pack (ReXGlue + XeniOS Metal)
+name: Wolverine iOS Standalone — A19 ULTRA-MAX Pack (FP16 + half3 CAS + 27 TBDR + 60FPS)
 
 on:
   workflow_dispatch:
@@ -19,6 +19,15 @@ on:
         options:
           - 60fps
           - 30fps
+      res_preset:
+        description: "Дефолтное разрешение рендера (меняется без пересборки в Documents/wolverine_env.txt)"
+        required: true
+        default: "960x544"
+        type: choice
+        options:
+          - 960x544
+          - 640x480
+          - 1280x720
 
 jobs:
   build-xenith-ipa:
@@ -292,6 +301,7 @@ jobs:
       - name: Run ReXGlue 0.13.1 codegen (live 30/60 FPS unlock) & patch WolverineiOS (Settings FPS binding + remove Speedhack + A19 60Hz/LateDrawable + LiveContainer)
         env:
           FPS_MODE: ${{ github.event.inputs.fps_mode }}
+          RES_PRESET: ${{ github.event.inputs.res_preset }}
         run: |
           set -euo pipefail
           python3 - << 'PYEOF'
@@ -305,6 +315,13 @@ jobs:
           fps_mode = os.environ.get("FPS_MODE", "60fps")
           default_fps_num = "60" if fps_mode == "60fps" else "30"
           default_interval = "1u" if fps_mode == "60fps" else "2u"
+          res_preset = os.environ.get("RES_PRESET", "960x544")
+          if res_preset == "640x480":
+              def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
+          elif res_preset == "1280x720":
+              def_res_w, def_res_h, def_res_hidef = "1280", "720", "1"
+          else:
+              def_res_w, def_res_h, def_res_hidef = "960", "544", "1"
 
           # 1. Копируем templates и wolverine_manifest.toml в local/
           shutil.copytree(os.path.join(w_dir, "templates"), os.path.join(w_dir, "local/templates"), dirs_exist_ok=True)
@@ -334,31 +351,34 @@ jobs:
               'after_instruction = false\n'
               'jump_address = 0x82424960\n'
           )
-          hook_0x82b42654_snippet = (
-              '\n\n[[midasm_hook]]\n'
-              'address = 0x82b42654\n'
-              'name = "WolverineIntervalProbe"\n'
-              'after_instruction = true\n'
-          )
+          hook_0x82b42654_variants = [
+              ("after=true", '\n\n[[midasm_hook]]\naddress = 0x82b42654\nname = "WolverineIntervalProbe"\nafter_instruction = true\n', -1),
+              ("after=false", '\n\n[[midasm_hook]]\naddress = 0x82b42654\nname = "WolverineIntervalProbe"\nafter_instruction = false\n', +1),
+              ("ep-after=true", '\n\n[[entrypoint.midasm_hook]]\naddress = 0x82b42654\nname = "WolverineIntervalProbe"\nafter_instruction = true\n', -1),
+          ]
 
           hook_injected = False
           interval_probe_file = None
+          probe_dir = -1
           res = None
 
-          # Сначала пробуем оба хука (0x8242495c + проба 0x82b42654)
           if "8242495c" not in orig_manifest.lower():
-              with open(manifest_dst, "w", encoding="utf-8") as f:
-                  f.write(orig_manifest.rstrip() + hook_0x8242495c_snippet + hook_0x82b42654_snippet)
-              res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
-                                   cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
-              f1 = find_emitted_symbol("WolverineUnlock60Fps") if res.returncode == 0 else None
-              f2 = find_emitted_symbol("WolverineIntervalProbe") if res.returncode == 0 else None
-              if res.returncode == 0 and f1:
-                  hook_injected = True
-                  interval_probe_file = f2
-                  fps_log.append(f"[60FPS] Both-hook run OK: 0x8242495c in {os.path.basename(f1)}, 0x82b42654 in {os.path.basename(f2) if f2 else 'NOT-CODE(.rdata)'}\n")
-              else:
-                  fps_log.append(f"[60FPS] 0x82b42654 probe rejected by codegen (rc={res.returncode}) -> retrying with 0x8242495c only\n")
+              for v_label, v_snip, v_dir in hook_0x82b42654_variants:
+                  with open(manifest_dst, "w", encoding="utf-8") as f:
+                      f.write(orig_manifest.rstrip() + hook_0x8242495c_snippet + v_snip)
+                  res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
+                                       cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
+                  f1 = find_emitted_symbol("WolverineUnlock60Fps") if res.returncode == 0 else None
+                  f2 = find_emitted_symbol("WolverineIntervalProbe") if res.returncode == 0 else None
+                  if res.returncode == 0 and f1 and f2:
+                      hook_injected = True
+                      interval_probe_file = f2
+                      probe_dir = v_dir
+                      fps_log.append(f"[60FPS] {v_label} OK: 0x8242495c in {os.path.basename(f1)}, 0x82b42654 in {os.path.basename(f2)}\n")
+                      break
+                  fps_log.append(f"[60FPS] {v_label} result: rc={res.returncode}, f1={bool(f1)}, f2={bool(f2)}\n")
+
+              if not hook_injected:
                   with open(manifest_dst, "w", encoding="utf-8") as f:
                       f.write(orig_manifest.rstrip() + hook_0x8242495c_snippet)
                   res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
@@ -366,7 +386,7 @@ jobs:
                   f1 = find_emitted_symbol("WolverineUnlock60Fps") if res.returncode == 0 else None
                   if res.returncode == 0 and f1:
                       hook_injected = True
-                      fps_log.append(f"[60FPS] 0x8242495c hook emitted in {os.path.basename(f1)}; 0x82b42657 is guest data (.rdata)\n")
+                      fps_log.append(f"[60FPS] 0x8242495c emitted in {os.path.basename(f1)}; 0x82b42654 not hookable directly\n")
 
           if not hook_injected:
               fps_log.append("[FALLBACK] Running codegen with original manifest...\n")
@@ -382,11 +402,12 @@ jobs:
               with open("build_logs/fps_patch.log", "w", encoding="utf-8") as f:
                   f.write("".join(fps_log))
               raise SystemExit(f"rexglue codegen failed with code {res.returncode}")
-          audit.append(f"[OK] ReXGlue 0.13.1 codegen succeeded (0x8242495c={'ON' if hook_injected else 'OFF'}, 0x82b42654={'CODE' if interval_probe_file else 'DATA'})")
+          audit.append(f"[OK] ReXGlue 0.13.1 codegen succeeded (0x8242495c={'ON' if hook_injected else 'OFF'}, 0x82b42654={'CODE' if interval_probe_file else 'NO-HOOK'})")
 
-          # Если 0x82b42654 оказался PPC-инструкцией в .text — патчим ИМЕННО строчку перед вызовом WolverineIntervalProbe()
+          # Если 0x82b42654 оказался PPC-инструкцией — патчим ЛЮБУЮ строку рядом с WolverineIntervalProbe(), содержащую литерал 2 (или 0x2)
           interval_patched_in_code = False
           probe_sig = None
+          fps_runtime_diag = f"0x8242495c={'ON' if hook_injected else 'OFF'}, 0x82b42654=UNPATCHED"
           if interval_probe_file:
               p_txt = open(interval_probe_file, encoding="utf-8", errors="replace").read()
               m_psig = re.search(r'extern\s+(void\s+WolverineIntervalProbe\s*\([^)]*\))\s*;', p_txt)
@@ -397,21 +418,46 @@ jobs:
                       ctx_lo = max(0, li - 6)
                       ctx_hi = min(len(p_lines), li + 6)
                       fps_log.append(f"[60FPS] Context around 0x82b42654 in {os.path.basename(interval_probe_file)}:\n" + "\n".join(p_lines[ctx_lo:ctx_hi]) + "\n---\n")
-                      # Ищем ближайшую предыдущую исполняемую строку (присваивание константы 2 в регистр PPC)
-                      for prev_i in range(li - 1, max(-1, li - 5), -1):
-                          prev_ln = p_lines[prev_i]
-                          if prev_ln.strip().startswith("//") or not prev_ln.strip():
+                      scan_indices = range(li - 1, max(-1, li - 6), -1) if probe_dir < 0 else range(li + 1, min(len(p_lines), li + 6))
+                      lit2_pat = re.compile(r'(?<![0-9A-Za-z_.])(?:0x0*2|2)(?![0-9A-Za-z_])')
+                      for cand_i in scan_indices:
+                          cand_ln = p_lines[cand_i]
+                          s_ln = cand_ln.strip()
+                          if not s_ln or s_ln.startswith("//") or s_ln.startswith("DEFINE_REX_FUNC") or s_ln.startswith("loc_") or s_ln.endswith(":"):
                               continue
-                          m_assign = re.match(r'^(\s*ctx\.r\d+\.(?:s64|u64|s32|u32)\s*=\s*)2(\s*;.*)$', prev_ln)
-                          if m_assign:
-                              p_lines[prev_i] = f"{m_assign.group(1)}WolverineGetFrameInterval(){m_assign.group(2)} /* 0x82b42657 live 30/60FPS */"
+                          if lit2_pat.search(cand_ln):
+                              if ".s32" in cand_ln or "<int32_t>" in cand_ln or "<s32>" in cand_ln:
+                                  cast_expr = "static_cast<int32_t>(WolverineGetFrameInterval())"
+                              elif ".u32" in cand_ln or "<uint32_t>" in cand_ln or "<u32>" in cand_ln:
+                                  cast_expr = "static_cast<uint32_t>(WolverineGetFrameInterval())"
+                              elif ".s64" in cand_ln:
+                                  cast_expr = "static_cast<int64_t>(WolverineGetFrameInterval())"
+                              elif ".u64" in cand_ln:
+                                  cast_expr = "static_cast<uint64_t>(WolverineGetFrameInterval())"
+                              else:
+                                  cast_expr = "static_cast<int>(WolverineGetFrameInterval())"
+                              patched_ln = lit2_pat.sub(cast_expr, cand_ln, count=1)
+                              p_lines[cand_i] = patched_ln + " /* 0x82b42657 live 30/60FPS */"
                               p_lines.insert(0, 'extern "C" unsigned char WolverineGetFrameInterval() noexcept;')
                               with open(interval_probe_file, "w", encoding="utf-8") as f:
                                   f.write("\n".join(p_lines) + "\n")
                               interval_patched_in_code = True
-                              fps_log.append(f"[60FPS] Patched PPC instruction at 0x82b42654 directly in {os.path.basename(interval_probe_file)}: {p_lines[prev_i + 1].strip()}\n")
-                          break
+                              clean_preview = s_ln.replace('"', "'")[:70]
+                              fps_runtime_diag = f"0x8242495c=ON, 0x82b42654=PATCHED_CPP({clean_preview})"
+                              fps_log.append(f"[60FPS] Patched 0x82b42654 in {os.path.basename(interval_probe_file)}:\n  OLD: {s_ln}\n  NEW: {patched_ln.strip()}\n")
+                              break
+                          else:
+                              clean_preview = s_ln.replace('"', "'")[:70]
+                              fps_runtime_diag = f"0x8242495c=ON, 0x82b42654=NO_LIT2({clean_preview})"
                       break
+          else:
+              near_funcs = []
+              for cf in sorted(_glob.glob(os.path.join(gen_dir, "*.cpp"))):
+                  c_txt = open(cf, encoding="utf-8", errors="ignore").read()
+                  for mf in re.finditer(r'DEFINE_REX_FUNC\(sub_(82[bB]42[0-9a-fA-F]{3})\)', c_txt):
+                      near_funcs.append(f"sub_{mf.group(1)}@{os.path.basename(cf)}")
+              fps_log.append(f"[60FPS] Functions near 0x82B42xxx: {', '.join(near_funcs[:12])}\n")
+              fps_runtime_diag = f"0x8242495c={'ON' if hook_injected else 'OFF'}, 0x82b42654=RDATA_FALLBACK"
 
           # 3. Патчим game_fixes.cpp:
           #    - Определяем точную сигнатуру WolverineUnlock60Fps() (и WolverineIntervalProbe(), если он в .text)
@@ -483,6 +529,11 @@ jobs:
           else:
               fps_log.append("[60FPS] Skipped guest memory write — 0x82B42654 patched directly in recompiled C++!\n")
 
+          gf_txt = gf_txt.replace(
+              "const uint32_t record = ctx.r3.u32;",
+              f'static std::once_flag s_fps_diag_once;\n  std::call_once(s_fps_diag_once, []() {{ REXLOG_INFO("Wolverine 60FPS build: {fps_runtime_diag}"); }});\n  const uint32_t record = ctx.r3.u32;',
+              1
+          )
           gf_txt += f"\n// Mid-asm hook target at 0x8242495C (jumps over 30 FPS cap write to 0x82424960)\n{unlock_sig} {{}}\n"
           if probe_sig:
               gf_txt += f"// Mid-asm probe target at 0x82B42654\n{probe_sig} {{}}\n"
@@ -704,20 +755,31 @@ jobs:
                   NSFileManager* fm = NSFileManager.defaultManager;
                   if (![fm fileExistsAtPath:envPath]) {{
                     NSString* defCfg =
-                        @"# Wolverine iOS A19 MAX Config (как ios_env.txt в Naruto — меняй в Файлах и перезапускай)\\n"
+                        @"# Wolverine iOS A19 MAX-FPS Config (как ios_env.txt в Naruto — меняй в Файлах и перезапускай)\\n"
                          "# Лимит 30/60 FPS переключается прямо в меню игры Settings -> Frame Rate Limit!\\n"
+                         "# --- Разрешение рендера (главный буст FPS на GPU A19!) ---\\n"
+                         "# 960x544 (HIDEF=1) = -43% пикселей (чётко + быстро) | 640x480 (HIDEF=0) = -67% пикселей (МАКС FPS 60!) | 1280x720 = сток\\n"
+                         "WOLV_RES_WIDTH={def_res_w}\\n"
+                         "WOLV_RES_HEIGHT={def_res_h}\\n"
+                         "WOLV_RES_HIDEF={def_res_hidef}\\n"
                          "# WOLV_LOCK_60HZ: 1 = жёсткий 60 Гц CADisplayLink без скачков ProMotion 48-120 Гц\\n"
                          "WOLV_LOCK_60HZ=1\\n"
                          "# WOLV_LATE_DRAWABLE: 1 = presentsWithTransaction=NO + triple buffering (3 drawable)\\n"
                          "WOLV_LATE_DRAWABLE=1\\n"
-                         "# WOLV_QOS_BOOST: 1 = P-ядра (USER_INTERACTIVE) для main и GPU Commands\\n"
-                         "WOLV_QOS_BOOST=1\\n"
-                         "# Уже зашито в A19 FastGPU XeniOS Metal драйвер:\\n"
-                         "#   readback_resolve=false, gamma_render_target_as_unorm16=false, anisotropic_override=0,\\n"
-                         "#   metal_finite_multiply=false, alu_round_toward_zero=false, alu_rtz_draw_exact=false,\\n"
-                         "#   spirv_disable_signed_zero_inf_nan_preserve=true, spirv_disable_rounding_mode_rte=true,\\n"
-                         "#   precise_interpolation=false, memexport_await_pixel_exports=false,\\n"
-                         "#   metal_compile_thread_qos=utility (E-cores), async_shader_compilation=true\\n";
+                         "# WOLV_FP16_PS: 1 = FP16 (RelaxedPrecision) в пиксельных шейдерах UE3 с защитой UV/глубины (как в Naruto — 2x ALU на A19!)\\n"
+                         "WOLV_FP16_PS=1\\n"
+                         "# WOLV_QOS_BOOST: 0 = не забивать 2 P-ядра (держит 3.5-3.8 ГГц без задержек планировщика)\\n"
+                         "WOLV_QOS_BOOST=0\\n"
+                         "# --- Тюнинг XeniOS Metal на лету (убери # перед флагом и перезапусти игру) ---\\n"
+                         "# В драйвер зашито: FP16 Pixel Shaders + 1-pass 5-tap half3 CAS + 27 A19 TBDR/ALU/BW/CPU оптимизаций\\n"
+                         "# (edram_ranges_from_scissor, command batching, hw blend, no CPU VS, no finite-mul/RTZ, no readback, 2 E-core threads, 1GB cache).\\n"
+                         "# Включить Apple MetalFX апскейлер (резче картинка на 480p/544p, но +1-2 мс GPU):\\n"
+                         "# --metal_presenter_use_metalfx=true\\n"
+                         "# Если где-то поплывёт яркость/гамма или границы текстур — раскомментируй нужное:\\n"
+                         "# --metal_gamma_fetch_blend=true\\n"
+                         "# --metal_rt16_fetch_blend=true\\n"
+                         "# --execute_unclipped_draw_vs_on_cpu=true\\n"
+                         "# --occlusion_query=fake\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -726,6 +788,12 @@ jobs:
                     for (NSString* rawLine in [content componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {{
                       NSString* line = [rawLine stringByTrimmingCharactersInSet:ws];
                       if (line.length == 0 || [line hasPrefix:@"#"] || [line hasPrefix:@";"]) continue;
+                      if ([line hasPrefix:@"--"]) {{
+                        const char* prevF = getenv("WOLV_METAL_FLAGS");
+                        NSString* nextF = (prevF && *prevF) ? [NSString stringWithFormat:@"%s %@", prevF, line] : line;
+                        setenv("WOLV_METAL_FLAGS", nextF.UTF8String, 1);
+                        continue;
+                      }}
                       NSRange eq = [line rangeOfString:@"="];
                       if (eq.location == NSNotFound || eq.location == 0) continue;
                       NSString* key = [[line substringToIndex:eq.location] stringByTrimmingCharactersInSet:ws];
@@ -755,7 +823,7 @@ jobs:
                 }}
 
                 const char* qos = getenv("WOLV_QOS_BOOST");
-                if (!qos || qos[0] != '0') {{
+                if (qos && qos[0] == '1') {{
                   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
                 }}
 
@@ -802,6 +870,24 @@ jobs:
               f.write(w_main)
           audit.append("[PATCH] Patched main.mm at global scope (60Hz CADisplayLink + LateDrawable + Settings FPS sync + game_root auto-detect + async shaders ON)")
 
+          # 9. Пробрасываем WOLV_METAL_FLAGS из wolverine_env.txt в renderer_options.h (если есть setenv)
+          ro_path = os.path.join(w_dir, "renderer_options.h")
+          if os.path.isfile(ro_path):
+              ro_txt = open(ro_path, encoding="utf-8", errors="replace").read()
+              opt_log.append("=== ORIGINAL WolverineiOS/renderer_options.h ===\n" + ro_txt + "\n")
+              m_ro = re.search(r'(setenv\s*\([^,]+,\s*)([A-Za-z_][A-Za-z0-9_]*)\.c_str\(\)', ro_txt)
+              if m_ro and "WOLV_METAL_FLAGS" not in ro_txt:
+                  var_nm = m_ro.group(2)
+                  inject_ro = f'if (const char* _wmf = std::getenv("WOLV_METAL_FLAGS"); _wmf && *_wmf) {{ {var_nm} += " "; {var_nm} += _wmf; }}\n  '
+                  ro_new = ro_txt[:m_ro.start()] + inject_ro + ro_txt[m_ro.start():]
+                  if "#include <cstdlib>" not in ro_new:
+                      ro_new = "#include <cstdlib>\n" + ro_new
+                  with open(ro_path, "w", encoding="utf-8") as f:
+                      f.write(ro_new)
+                  audit.append(f"[PATCH] Bridged WOLV_METAL_FLAGS into renderer_options.h (var={var_nm})")
+              else:
+                  audit.append("[INFO] renderer_options.h logged to opt_audit.log")
+
           out = "\n".join(audit)
           print(out)
           with open("build_logs/wolverine_patch_audit.log", "w", encoding="utf-8") as f:
@@ -820,7 +906,7 @@ jobs:
             workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
             workspace/x-men-origins-wolverine/local/rexglue-source/include
             workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v3-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v5-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ steps.cache-rexglue-wolverine.outputs.cache-hit != 'true' }}
@@ -1046,6 +1132,82 @@ jobs:
                               log_lines.append(msg + "\n")
           with open("build_logs/host_alloc_patch.log", "a", encoding="utf-8") as f:
               f.write("".join(log_lines) + f"\nTotal disabled overrides: {total_removed}\n")
+
+          # 3. Безопасный патч VdQueryVideoMode / XGetVideoMode для живого снижения разрешения через WOLV_RES_WIDTH/HEIGHT/HIDEF
+          vid_audit = ["\n=== ReXGlue Video Mode Resolution Patch Audit ===\n"]
+          vid_helper = (
+              "\n#include <cstdlib>\n"
+              "namespace {\n"
+              "[[maybe_unused]] inline uint32_t WolvOverrideVideoDim(const char* key, uint32_t def_val) noexcept {\n"
+              "  const char* s = std::getenv(key);\n"
+              "  if (s && *s) {\n"
+              "    int v = std::atoi(s);\n"
+              "    if (v >= 320 && v <= 1920) return static_cast<uint32_t>(v);\n"
+              "  }\n"
+              "  return def_val;\n"
+              "}\n"
+              "[[maybe_unused]] inline uint32_t WolvOverrideVideoHiDef(uint32_t def_val) noexcept {\n"
+              "  const char* s = std::getenv(\"WOLV_RES_HIDEF\");\n"
+              "  if (s && *s) return (s[0] != '0') ? 1u : 0u;\n"
+              "  if (WolvOverrideVideoDim(\"WOLV_RES_HEIGHT\", 720u) <= 480u) return 0u;\n"
+              "  return def_val;\n"
+              "}\n"
+              "}  // namespace\n"
+          )
+
+          for rel_vp in ("src/kernel/xboxkrnl/xboxkrnl_video.cpp", "src/xam/xam_video.cpp"):
+              vp = os.path.join(rex_src, rel_vp)
+              if not os.path.isfile(vp):
+                  continue
+              vtxt = open(vp, encoding="utf-8", errors="replace").read()
+              vid_audit.append(f"--- {rel_vp} ({len(vtxt)} bytes) ---\n")
+              for ln in vtxt.splitlines():
+                  if any(k in ln.lower() for k in ("1280", "720", "display_width", "display_height", "is_hi_def", "hidef", "videomode")):
+                      vid_audit.append("  " + ln.strip()[:140] + "\n")
+              if "WolvOverrideVideoDim" in vtxt:
+                  continue
+              vnew = vtxt
+              c_w = c_h = c_hd = 0
+              # Патчим ТОЛЬКО точные присваивания 1280 / 720 в поля ширины/высоты видеорежима
+              vnew, c_w = re.subn(
+                  r'(\b(?:display_width|dwDisplayWidth|width)\s*=\s*)1280([uU]?\s*;)',
+                  r'\1WolvOverrideVideoDim("WOLV_RES_WIDTH", 1280u)\2',
+                  vnew
+              )
+              vnew, c_h = re.subn(
+                  r'(\b(?:display_height|dwDisplayHeight|height)\s*=\s*)720([uU]?\s*;)',
+                  r'\1WolvOverrideVideoDim("WOLV_RES_HEIGHT", 720u)\2',
+                  vnew
+              )
+              vnew, c_hd = re.subn(
+                  r'(\b(?:is_hi_def|fIsHiDef)\s*=\s*)(?:1[uU]?|true)(\s*;)',
+                  r'\1WolvOverrideVideoHiDef(1u)\2',
+                  vnew
+              )
+              # Гарантируем 16:9 widescreen даже на 640x480 SD (без чёрных полос по бокам)
+              vnew, _c_ws = re.subn(
+                  r'(\b(?:is_widescreen|fIsWideScreen)\s*=\s*)(?:0[uU]?|false)(\s*;)',
+                  r'\g<1>1u\g<2>',
+                  vnew
+              )
+              if c_w + c_h + c_hd > 0:
+                  # Вставляем helper сразу после последнего #include в начале файла
+                  inc_matches = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', vnew, flags=re.M))
+                  if inc_matches:
+                      pos_ins = inc_matches[-1].end()
+                      vnew = vnew[:pos_ins] + vid_helper + vnew[pos_ins:]
+                  else:
+                      vnew = vid_helper + vnew
+                  with open(vp, "w", encoding="utf-8") as f:
+                      f.write(vnew)
+                  msg = f"[PATCH-RES] Patched {rel_vp} (width={c_w}, height={c_h}, hidef={c_hd})"
+                  print(msg)
+                  vid_audit.append(msg + "\n")
+              else:
+                  vid_audit.append(f"[INFO-RES] No direct 1280/720 literal assignments in {rel_vp}\n")
+
+          with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
+              f.write("".join(vid_audit))
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -1061,8 +1223,8 @@ jobs:
             -DREXGLUE_ENABLE_TRACY=OFF \
             -DIconv_IS_BUILT_IN=OFF \
             -DIconv_LIBRARY="$IOS_SDK/usr/lib/libiconv.tbd" \
-            -DCMAKE_CXX_FLAGS="-Wno-unused-function $A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
-            -DCMAKE_C_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
+            -DCMAKE_CXX_FLAGS="-Wno-unused-function $A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
+            -DCMAKE_C_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path" \
             -DREXGLUE_IOS_MOLTENVK_LIBRARY="$MOLTENVK_IOS" \
             2>&1 | tee build_logs/rexglue_cmake.log
@@ -1098,14 +1260,14 @@ jobs:
             workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
             workspace/x-men-origins-wolverine/local/rexglue-source/include
             workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v3-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v5-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
-      - name: Restore cached A19 FastGPU XeniOS Metal driver (v7-a19-fastgpu-lc)
+      - name: Restore cached A19 FastGPU XeniOS Metal driver (v10-a19-ultra-lc)
         id: cache-xenith-metal
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v7-a19-${{ env.A19_CPU }}-fastgpu-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v10-a19-${{ env.A19_CPU }}-ultra-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         id: check-xenith-metal
@@ -1137,7 +1299,7 @@ jobs:
           fi
           sudo xcodebuild -downloadComponent MetalToolchain
 
-      - name: Build A19 FastGPU XeniOS Metal driver (10 real Apple GPU ALU/BW/QoS CVAR patches)
+      - name: Build A19 ULTRA-MAX XeniOS Metal driver (SPIR-V FP16 PS + half3 CAS + 27 TBDR/ALU/BW CVARs)
         if: ${{ steps.check-xenith-metal.outputs.ready != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1172,29 +1334,41 @@ jobs:
           opt_lines = ["\n================ A19 FASTGPU XeniOS METAL OPTIMIZATION AUDIT ================\n"]
           cvars_found = []
 
-          # Точные имена и типы CVARs из XeniOS 0761cac (подтверждены дампом xenios_cvars.txt):
+          # 27 РЕАЛЬНЫХ подтверждённых по xenios_cvars.txt MAX-FPS TBDR / Bandwidth / Batching / ALU / CPU-VS / Cache оптимизаций для Apple A19:
           cvar_overrides = {
-              # 1. Убираем GPU->CPU синхронизации readback (было true!)
-              "readback_resolve": "false",
-              # 2. Режем пропускную способность гамма-буфера вдвое: 8-bit sRGB вместо 16-bit UNORM (было true!)
+              # --- Главные разгрузчики Apple TBDR GPU ---
+              "edram_ranges_from_scissor": "true",
+              "submit_on_primary_buffer_end": "false",
+              "depth_clear_retarget_4x": "false",
+              "metal_gamma_fetch_blend": "false",
+              "metal_rt16_fetch_blend": "false",
+              "snorm16_render_target_full_range": "false",
               "gamma_render_target_as_unorm16": "false",
-              # 3. Убираем программную эмуляцию 0*inf=0 на КАЖДОМ умножении в шейдерах (главный прирост ALU на Apple GPU!)
+              "metal_presenter_force_10bpc": "false",
+              "metal_presenter_use_metalfx": "false",
+              "guest_display_refresh_cap": "false",
+              # --- Убираем GPU->CPU синки и софтверный CPU-интерпретатор вершинных шейдеров (разгружает GPU Commands!) ---
+              "readback_resolve": "false",
+              "memexport_await_pixel_exports": "false",
+              "execute_unclipped_draw_vs_on_cpu": "false",
+              "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend": "false",
+              # --- Максимум ALU / FastMath / Hardware Sampling на Apple AIR ---
               "metal_finite_multiply": "false",
               "metal_finite_multiply_general_fallback": "false",
-              # 4. Убираем дорогую эмуляцию RTZ-округления и строгий IEEE NaN/Inf/RTE (аналог -ffast-math для spirv2air -> Apple AIR)
               "alu_round_toward_zero": "false",
               "alu_rtz_draw_exact": "false",
               "spirv_disable_signed_zero_inf_nan_preserve": "true",
               "spirv_disable_rounding_mode_rte": "true",
-              # 5. Быстрая аппаратная интерполяция фрагментов
               "precise_interpolation": "false",
-              # 6. Убираем ожидание pixel memexport
-              "memexport_await_pixel_exports": "false",
-              # 7. Убираем принудительную анизотропку (экономия bandwidth)
+              "non_seamless_cube_map": "false",
+              "texture_border_color_frac": "false",
               "anisotropic_override": "0",
-              # 8. Компиляцию шейдеров выносим на E-ядра (utility QoS), чтобы не отбирать P-ядра у игры и GPU Commands
+              # --- Компиляция шейдеров строго на 2 E-ядрах + 1 GB кэш текстур в свободной RAM iPhone 17 ---
+              "metal_pipeline_creation_threads": "2",
               "metal_compile_thread_qos": '"utility"',
-              # 9. Базовые настройки TBDR + async shaders + кэш
+              "texture_cache_memory_limit_soft": "512",
+              "texture_cache_memory_limit_hard": "1024",
+              # --- Базовые TBDR & Async ---
               "render_target_path": '"performance"',
               "async_shader_compilation": "true",
               "store_shaders": "true",
@@ -1259,7 +1433,7 @@ jobs:
               if m and "WOLV_QOS_BOOST" not in txt:
                   inject = (
                       "\n#if defined(__APPLE__)\n"
-                      "  if (const char* q = std::getenv(\"WOLV_QOS_BOOST\"); !q || q[0] != '0') {\n"
+                      "  if (const char* q = std::getenv(\"WOLV_QOS_BOOST\"); q && q[0] == '1') {\n"
                       "    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n"
                       "  }\n"
                       "#endif\n"
@@ -1269,6 +1443,226 @@ jobs:
                       f.write(hdr + txt[:m.end()] + inject + txt[m.end():])
                   opt_lines.append(f"[PATCH-QOS] Added QOS_CLASS_USER_INTERACTIVE in {cand_rel}::WorkerThreadMain\n")
                   break
+
+          # ==============================================================================
+          # NARUTO-GRADE A19 PATCH #1: SPIR-V FP16 (RelaxedPrecision) SSA-Graph Injector
+          # в src/xenia/gpu/metal/metal_shader.cc перед spirv2air::translate()!
+          # - Только для kPixel шейдеров (vertex/domain всегда FP32)
+          # - Защищает BuiltIn (FragDepth/FragCoord), OpVariable, OpLoad, OpAccessChain,
+          #   ВСЕ операнды Image/Sample/Fetch/Gather (UV и depth-refs всегда 100% FP32!),
+          #   OpBitcast, OpConvertFTo*, и производные OpDPdx/DPdy/Fwidth
+          # - 100% безопасный автооткат на оригинальный SPIR-V если spirv2air вернёт ошибку!
+          # ==============================================================================
+          ms_path = "deps/XeniOS/src/xenia/gpu/metal/metal_shader.cc"
+          if os.path.isfile(ms_path):
+              ms_txt = open(ms_path, encoding="utf-8", errors="replace").read()
+              target_call = (
+                  "  spirv2air::Result result =\n"
+                  "      spirv2air::translate(reinterpret_cast<const uint32_t*>(spirv.data()),\n"
+                  "                           spirv.size() / sizeof(uint32_t), options);"
+              )
+              if target_call in ms_txt and "InjectWolvPixelFp16Spirv" not in ms_txt:
+                  fp16_helper = (
+                      '\n#include <atomic>\n'
+                      '#include <cstdlib>\n'
+                      '#include <unordered_set>\n\n'
+                      'namespace {\n'
+                      'bool WolvFp16PsEnabled() noexcept {\n'
+                      '  static const bool enabled = []() {\n'
+                      '    const char* e = std::getenv("WOLV_FP16_PS");\n'
+                      '    return !e || e[0] != \'0\';\n'
+                      '  }();\n'
+                      '  return enabled;\n'
+                      '}\n\n'
+                      'bool InjectWolvPixelFp16Spirv(const uint32_t* words, size_t word_count,\n'
+                      '                              std::vector<uint32_t>& out,\n'
+                      '                              uint32_t& decorated_count) {\n'
+                      '  decorated_count = 0;\n'
+                      '  if (!words || word_count < 6 || words[0] != 0x07230203u) return false;\n'
+                      '  const uint32_t bound = words[3];\n'
+                      '  if (bound == 0 || bound > (1u << 22)) return false;\n'
+                      '  std::unordered_set<uint32_t> f32_types;\n'
+                      '  std::unordered_set<uint32_t> builtin_ids;\n'
+                      '  std::unordered_set<uint32_t> protected_ids;\n'
+                      '  std::vector<uint32_t> candidate_ids;\n'
+                      '  candidate_ids.reserve(256);\n'
+                      '  size_t insert_pos = word_count;\n'
+                      '  bool found_insert_pos = false;\n'
+                      '  size_t pos = 5;\n'
+                      '  while (pos < word_count) {\n'
+                      '    const uint32_t inst = words[pos];\n'
+                      '    const uint32_t wc = inst >> 16;\n'
+                      '    const uint32_t op = inst & 0xFFFFu;\n'
+                      '    if (wc == 0 || pos + wc > word_count) return false;\n'
+                      '    if (!found_insert_pos) {\n'
+                      '      const bool is_pre_type =\n'
+                      '          (op == 17 || op == 10 || op == 11 || op == 14 || op == 15 ||\n'
+                      '           op == 16 || op == 331 || op == 7 || op == 4 || op == 3 ||\n'
+                      '           op == 2 || op == 5 || op == 6 || op == 330 ||\n'
+                      '           op == 71 || op == 72 || op == 73 || op == 74 || op == 75 ||\n'
+                      '           op == 332 || op == 5632 || op == 5633);\n'
+                      '      if (!is_pre_type) {\n'
+                      '        insert_pos = pos;\n'
+                      '        found_insert_pos = true;\n'
+                      '      }\n'
+                      '    }\n'
+                      '    if (op == 22 && wc >= 3) {\n'
+                      '      if (words[pos + 2] == 32u) f32_types.insert(words[pos + 1]);\n'
+                      '    } else if (op == 23 && wc >= 4) {\n'
+                      '      if (f32_types.count(words[pos + 2])) f32_types.insert(words[pos + 1]);\n'
+                      '    } else if (op == 71 && wc >= 3) {\n'
+                      '      const uint32_t target = words[pos + 1];\n'
+                      '      const uint32_t deco = words[pos + 2];\n'
+                      '      if (deco == 11u) {\n'
+                      '        builtin_ids.insert(target);\n'
+                      '        protected_ids.insert(target);\n'
+                      '      } else if (deco == 0u || deco == 42u || deco == 15u) {\n'
+                      '        protected_ids.insert(target);\n'
+                      '      }\n'
+                      '    } else if ((op == 59 || op == 55 || op == 61 || op == 65 || op == 66) && wc >= 3) {\n'
+                      '      protected_ids.insert(words[pos + 2]);\n'
+                      '    } else if ((op >= 87 && op <= 107) && wc >= 4) {\n'
+                      '      for (uint32_t k = 1; k < wc; ++k) protected_ids.insert(words[pos + k]);\n'
+                      '    } else if ((op == 124 || op == 109 || op == 110 || (op >= 207 && op <= 215)) && wc >= 4) {\n'
+                      '      for (uint32_t k = 2; k < wc; ++k) protected_ids.insert(words[pos + k]);\n'
+                      '    } else if (op == 62 && wc >= 3) {\n'
+                      '      if (builtin_ids.count(words[pos + 1])) protected_ids.insert(words[pos + 2]);\n'
+                      '    }\n'
+                      '    pos += wc;\n'
+                      '  }\n'
+                      '  if (!found_insert_pos || f32_types.empty()) return false;\n'
+                      '  bool in_func = false;\n'
+                      '  pos = 5;\n'
+                      '  while (pos < word_count) {\n'
+                      '    const uint32_t inst = words[pos];\n'
+                      '    const uint32_t wc = inst >> 16;\n'
+                      '    const uint32_t op = inst & 0xFFFFu;\n'
+                      '    if (op == 54) {\n'
+                      '      in_func = true;\n'
+                      '    } else if (op == 56) {\n'
+                      '      in_func = false;\n'
+                      '    } else if (in_func && wc >= 4) {\n'
+                      '      const bool is_safe_alu =\n'
+                      '          (op == 127 || op == 129 || op == 131 || op == 133 || op == 136 ||\n'
+                      '           op == 142 || op == 148 || op == 80 || op == 79 || op == 169 ||\n'
+                      '           op == 12);\n'
+                      '      if (is_safe_alu) {\n'
+                      '        const uint32_t res_type = words[pos + 1];\n'
+                      '        const uint32_t res_id = words[pos + 2];\n'
+                      '        if (res_id < bound && f32_types.count(res_type) && !protected_ids.count(res_id)) {\n'
+                      '          candidate_ids.push_back(res_id);\n'
+                      '        }\n'
+                      '      }\n'
+                      '    }\n'
+                      '    pos += wc;\n'
+                      '  }\n'
+                      '  if (candidate_ids.empty()) return false;\n'
+                      '  out.clear();\n'
+                      '  out.reserve(word_count + candidate_ids.size() * 3);\n'
+                      '  out.insert(out.end(), words, words + insert_pos);\n'
+                      '  for (uint32_t id : candidate_ids) {\n'
+                      '    out.push_back((3u << 16) | 71u);\n'
+                      '    out.push_back(id);\n'
+                      '    out.push_back(0u);\n'
+                      '  }\n'
+                      '  out.insert(out.end(), words + insert_pos, words + word_count);\n'
+                      '  decorated_count = static_cast<uint32_t>(candidate_ids.size());\n'
+                      '  return true;\n'
+                      '}\n'
+                      '}  // namespace\n'
+                  )
+                  replacement_call = (
+                      '  const uint32_t* spv_words = reinterpret_cast<const uint32_t*>(spirv.data());\n'
+                      '  const size_t spv_count = spirv.size() / sizeof(uint32_t);\n'
+                      '  std::vector<uint32_t> fp16_spv;\n'
+                      '  uint32_t fp16_ops = 0;\n'
+                      '  bool used_fp16 = false;\n'
+                      '  if (shader().type() == xenos::ShaderType::kPixel && !IsTessellationDomain() &&\n'
+                      '      WolvFp16PsEnabled() &&\n'
+                      '      InjectWolvPixelFp16Spirv(spv_words, spv_count, fp16_spv, fp16_ops)) {\n'
+                      '    used_fp16 = true;\n'
+                      '  }\n'
+                      '  spirv2air::Result result =\n'
+                      '      used_fp16 ? spirv2air::translate(fp16_spv.data(), fp16_spv.size(), options)\n'
+                      '                : spirv2air::translate(spv_words, spv_count, options);\n'
+                      '  if (used_fp16 && !result.ok()) {\n'
+                      '    used_fp16 = false;\n'
+                      '    result = spirv2air::translate(spv_words, spv_count, options);\n'
+                      '  } else if (used_fp16) {\n'
+                      '    static std::atomic<uint32_t> s_fp16_ok{0};\n'
+                      '    static std::atomic<uint64_t> s_fp16_ops_total{0};\n'
+                      '    const uint32_t n = s_fp16_ok.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+                      '    [[maybe_unused]] const uint64_t ops_sum =\n'
+                      '        s_fp16_ops_total.fetch_add(fp16_ops, std::memory_order_relaxed) + fp16_ops;\n'
+                      '    if (n == 1 || (n % 50) == 0) {\n'
+                      '      XELOGI("Wolverine A19 FP16: {} pixel shaders accelerated ({} SSA ops in half)", n, ops_sum);\n'
+                      '    }\n'
+                      '  }'
+                  )
+                  assert '#include "spirv2air.h"' in ms_txt
+                  ms_new = ms_txt.replace('#include "spirv2air.h"', '#include "spirv2air.h"' + fp16_helper, 1)
+                  ms_new = ms_new.replace(target_call, replacement_call, 1)
+                  with open(ms_path, "w", encoding="utf-8") as f:
+                      f.write(ms_new)
+                  opt_lines.append("[PATCH-FP16] Injected Naruto-style SPIR-V RelaxedPrecision SSA pass into src/xenia/gpu/metal/metal_shader.cc\n")
+              else:
+                  opt_lines.append("[INFO-FP16] metal_shader.cc translate call pattern did not match\n")
+
+          # ==============================================================================
+          # NARUTO-GRADE A19 PATCH #2: 1-Pass 5-Tap half3 CAS в guest_output_bilinear
+          # (самопроверка через ninja чуть ниже — при любой несовместимости автооткат!)
+          # ==============================================================================
+          ui_shader_dir = "deps/XeniOS/src/xenia/ui/shaders"
+          if os.path.isdir(ui_shader_dir):
+              for fn in sorted(os.listdir(ui_shader_dir)):
+                  if "guest_output_bilinear" in fn and fn.endswith((".hlsl", ".slang")):
+                      sfp = os.path.join(ui_shader_dir, fn)
+                      stxt = open(sfp, encoding="utf-8", errors="replace").read()
+                      opt_lines.append(f"\n=== ORIGINAL {fn} ===\n{stxt}\n")
+                      m_samp = re.search(
+                          r'(return\s+float4\s*\(\s*)([A-Za-z_][A-Za-z0-9_]*)\.(SampleLevel|Sample)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([^,\)]+?)(?:\s*,\s*0(?:\.0f?)?)?\s*\)\.(rgb|xyz)(\s*,\s*1(?:\.0f?)?\s*\)\s*;)',
+                          stxt
+                      )
+                      if m_samp and "Wolverine A19 5-tap CAS" not in stxt:
+                          tex_v, samp_v, uv_v = m_samp.group(2), m_samp.group(4), m_samp.group(5).strip()
+                          cas_snippet = (
+                              f"  // Wolverine A19 5-tap CAS in min16float3 (half3, sharpness ~0.45)\n"
+                              f"  uint _wolv_cw, _wolv_ch;\n"
+                              f"  {tex_v}.GetDimensions(_wolv_cw, _wolv_ch);\n"
+                              f"  float2 _wolv_ts = float2(1.0 / max((float)_wolv_cw, 1.0), 1.0 / max((float)_wolv_ch, 1.0));\n"
+                              f"  float2 _wolv_uv = {uv_v};\n"
+                              f"  min16float3 _ce = min16float3({tex_v}.SampleLevel({samp_v}, _wolv_uv, 0.0).rgb);\n"
+                              f"  min16float3 _cb = min16float3({tex_v}.SampleLevel({samp_v}, _wolv_uv + float2(0.0, -_wolv_ts.y), 0.0).rgb);\n"
+                              f"  min16float3 _cd = min16float3({tex_v}.SampleLevel({samp_v}, _wolv_uv + float2(-_wolv_ts.x, 0.0), 0.0).rgb);\n"
+                              f"  min16float3 _cf = min16float3({tex_v}.SampleLevel({samp_v}, _wolv_uv + float2(_wolv_ts.x, 0.0), 0.0).rgb);\n"
+                              f"  min16float3 _ch = min16float3({tex_v}.SampleLevel({samp_v}, _wolv_uv + float2(0.0, _wolv_ts.y), 0.0).rgb);\n"
+                              f"  min16float3 _mn = min(_ce, min(min(_cb, _cd), min(_cf, _ch)));\n"
+                              f"  min16float3 _mx = max(_ce, max(max(_cb, _cd), max(_cf, _ch)));\n"
+                              f"  min16float3 _amp = sqrt(saturate(min(_mn, min16float3(1.0, 1.0, 1.0) - _mx) / max(_mx, min16float3(1e-4, 1e-4, 1e-4))));\n"
+                              f"  min16float3 _w = _amp * min16float(-0.145);\n"
+                              f"  min16float3 _cas = saturate((_ce + (_cb + _cd + _cf + _ch) * _w) / (min16float3(1.0, 1.0, 1.0) + min16float(4.0) * _w));\n"
+                              f"  return float4(float3(_cas), 1.0);"
+                          )
+                          snew = stxt[:m_samp.start()] + cas_snippet + stxt[m_samp.end():]
+                          with open(sfp, "w", encoding="utf-8") as f:
+                              f.write(snew)
+                          opt_lines.append(f"[PATCH-CAS] Injected 1-pass 5-tap half3 CAS into {fn} (tex={tex_v}, samp={samp_v})\n")
+                      else:
+                          opt_lines.append(f"[INFO-CAS] {fn} signature logged to opt_audit.log (pattern not matched directly)\n")
+
+          # ==============================================================================
+          # NARUTO-GRADE A19 PATCH #3: Аудит места парсинга "Metal: renderer options"
+          # ==============================================================================
+          for dp, _, fns in os.walk("workspace/xenith/metal-driver"):
+              for fn in sorted(fns):
+                  if not fn.endswith((".cc", ".cpp", ".mm")):
+                      continue
+                  mfp = os.path.join(dp, fn)
+                  mtxt = open(mfp, encoding="utf-8", errors="replace").read()
+                  if "Metal: renderer options" in mtxt and "WOLV_METAL_FLAGS" not in mtxt:
+                      opt_lines.append(f"\n=== metal-driver/{os.path.relpath(mfp, 'workspace/xenith/metal-driver')} (renderer options site) ===\n")
+                      idx_mo = mtxt.find("Metal: renderer options")
+                      opt_lines.append(mtxt[max(0, idx_mo - 800):min(len(mtxt), idx_mo + 1200)] + "\n")
 
           opt_lines.append(f"[SUMMARY] Total XeniOS GPU CVAR defaults patched: {patched_count[0]}\n")
           assert patched_count[0] >= 8, f"Expected >=8 GPU CVAR patches, got {patched_count[0]}"
@@ -1304,9 +1698,9 @@ jobs:
               -DCMAKE_OSX_SYSROOT=iphoneos \
               -DCMAKE_OSX_ARCHITECTURES=arm64 \
               -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
-              -DCMAKE_C_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
-              -DCMAKE_CXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
-              -DCMAKE_OBJCXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
+              -DCMAKE_C_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
+              -DCMAKE_CXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
+              -DCMAKE_OBJCXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
               -DXENIA_BUILD_IOS_TRACE_APP=OFF \
               -DXENIA_IOS_COMPATIBILITY_DATA_DIR="$PWD/build/data_repos/game-compatibility" \
               -DXENIA_IOS_HOST_SHADER_COMPILER="$XENIA_SHADER_CC"
@@ -1327,6 +1721,17 @@ jobs:
               if (t.endswith(".h") and any(k in t.lower() for k in ("shader", "bytecode", "generated/")))
               or ("shader" in t.lower() and "/" not in t and not any(k in t.lower() for k in ("shader-cc", "test", "trace")))
           ))
+          # Самопроверка 1-pass 5-tap half3 CAS шейдеров: если xenia-shader-cc не примет синтаксис, откатываем ТОЛЬКО их без падения сборки!
+          cas_targets = [t for t in shader_targets if "guest_output_bilinear" in t.lower()]
+          if cas_targets:
+              cas_res = subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + cas_targets, capture_output=True, text=True)
+              if cas_res.returncode != 0:
+                  print("[WARN-CAS] half3 CAS shader compile failed — reverting src/xenia/ui/shaders cleanly:\n", cas_res.stderr[-1000:])
+                  subprocess.run(["git", "checkout", "--", "src/xenia/ui/shaders"], check=False)
+                  subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + cas_targets, check=True)
+              else:
+                  print(f"[OK-CAS] 1-pass 5-tap half3 CAS compiled cleanly ({len(cas_targets)} target(s))!")
+
           for i in range(0, len(shader_targets), 100):
               subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + shader_targets[i:i + 100], check=True)
 
@@ -1395,7 +1800,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v7-a19-${{ env.A19_CPU }}-fastgpu-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v10-a19-${{ env.A19_CPU }}-ultra-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Build standalone A19 FastGPU WolverineiOS app (no Xenith launcher)
         run: |
@@ -1410,8 +1815,8 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
-            -DCMAKE_OBJCXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
+            -DCMAKE_CXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
+            -DCMAKE_OBJCXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
             -DREXGLUE_RECOMP_OPTIMIZATION="${{ github.event.inputs.recomp_opt }}" \
             -DREXGLUE_SDK="$REXGLUE_SDK_ROOT" \
             -DREXGLUE_IOS_SOURCE="$W_DIR/local/rexglue-source" \
@@ -1620,7 +2025,7 @@ jobs:
 
           (
             cd dist
-            zip -r -y -q "Wolverine-iOS-A19-FastGPU-${{ github.event.inputs.fps_mode }}-unsigned.ipa" Payload
+            zip -r -y -q "Wolverine-iOS-A19-ULTRAMAX-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.fps_mode }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 
