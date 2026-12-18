@@ -1110,47 +1110,48 @@ jobs:
               r'\b(DEFINE_(?:bool|string|int32|uint32|double|float))\(\s*([A-Za-z0-9_]+)\s*,\s*([^,\n]+)\s*,'
           )
 
-          patched_count = 0
+          patched_count = [0]
+
+          def patch_cvar_file(fp):
+              txt = open(fp, encoding="utf-8", errors="replace").read()
+              rel = os.path.relpath(fp, "deps/XeniOS")
+              file_changed = [False]
+
+              def repl(m):
+                  macro, name, old_val = m.group(1), m.group(2), m.group(3).strip()
+                  cvars_found.append(f"{name} ({macro}, default={old_val})  [{rel}]")
+                  new_val = cvar_overrides.get(name)
+                  if new_val is None:
+                      return m.group(0)
+                  if name == "metal_compile_thread_qos" and '"utility"' not in txt:
+                      opt_lines.append(f"[CVAR-SKIP] {name}: 'utility' not referenced in {rel}, keeping {old_val}\n")
+                      return m.group(0)
+                  if macro == "DEFINE_bool" and new_val not in ("true", "false"):
+                      return m.group(0)
+                  if macro == "DEFINE_string" and not (new_val.startswith('"') and new_val.endswith('"')):
+                      return m.group(0)
+                  if macro in ("DEFINE_int32", "DEFINE_uint32") and not re.fullmatch(r'-?\d+[uU]?', new_val):
+                      return m.group(0)
+                  if old_val == new_val:
+                      opt_lines.append(f"[CVAR-OK] {name} already {new_val} ({rel})\n")
+                      return m.group(0)
+                  file_changed[0] = True
+                  patched_count[0] += 1
+                  opt_lines.append(f"[CVAR-PATCH] {name}: {old_val} -> {new_val} ({rel})\n")
+                  return f"{macro}({name}, {new_val},"
+
+              new_txt = cvar_pat.sub(repl, txt)
+              if file_changed[0]:
+                  with open(fp, "w", encoding="utf-8") as f:
+                      f.write(new_txt)
+
           for sub in ("deps/XeniOS/src/xenia/gpu", "deps/XeniOS/src/xenia/ui/metal"):
               if not os.path.isdir(sub):
                   continue
               for dp, _, fns in os.walk(sub):
                   for fn in sorted(fns):
-                      if not fn.endswith((".cc", ".cpp", ".mm", ".h")):
-                          continue
-                      fp = os.path.join(dp, fn)
-                      txt = open(fp, encoding="utf-8", errors="replace").read()
-                      rel = os.path.relpath(fp, "deps/XeniOS")
-                      changed = False
-
-                      def repl(m):
-                          nonlocal changed, patched_count
-                          macro, name, old_val = m.group(1), m.group(2), m.group(3).strip()
-                          cvars_found.append(f"{name} ({macro}, default={old_val})  [{rel}]")
-                          new_val = cvar_overrides.get(name)
-                          if new_val is None:
-                              return m.group(0)
-                          if name == "metal_compile_thread_qos" and '"utility"' not in txt:
-                              opt_lines.append(f"[CVAR-SKIP] {name}: 'utility' not referenced in {rel}, keeping {old_val}\n")
-                              return m.group(0)
-                          if macro == "DEFINE_bool" and new_val not in ("true", "false"):
-                              return m.group(0)
-                          if macro == "DEFINE_string" and not (new_val.startswith('"') and new_val.endswith('"')):
-                              return m.group(0)
-                          if macro in ("DEFINE_int32", "DEFINE_uint32") and not re.fullmatch(r'-?\d+[uU]?', new_val):
-                              return m.group(0)
-                          if old_val == new_val:
-                              opt_lines.append(f"[CVAR-OK] {name} already {new_val} ({rel})\n")
-                              return m.group(0)
-                          changed = True
-                          patched_count += 1
-                          opt_lines.append(f"[CVAR-PATCH] {name}: {old_val} -> {new_val} ({rel})\n")
-                          return f"{macro}({name}, {new_val},"
-
-                      new_txt = cvar_pat.sub(repl, txt)
-                      if changed:
-                          with open(fp, "w", encoding="utf-8") as f:
-                              f.write(new_txt)
+                      if fn.endswith((".cc", ".cpp", ".mm", ".h")):
+                          patch_cvar_file(os.path.join(dp, fn))
 
           # QoS P-core boost на рабочем потоке GPU Commands (WorkerThreadMain)
           for cand_rel in ("src/xenia/gpu/command_processor.cc", "src/xenia/gpu/metal/metal_command_processor.cc"):
@@ -1173,8 +1174,8 @@ jobs:
                   opt_lines.append(f"[PATCH-QOS] Added QOS_CLASS_USER_INTERACTIVE in {cand_rel}::WorkerThreadMain\n")
                   break
 
-          opt_lines.append(f"[SUMMARY] Total XeniOS GPU CVAR defaults patched: {patched_count}\n")
-          assert patched_count >= 8, f"Expected >=8 GPU CVAR patches, got {patched_count}"
+          opt_lines.append(f"[SUMMARY] Total XeniOS GPU CVAR defaults patched: {patched_count[0]}\n")
+          assert patched_count[0] >= 8, f"Expected >=8 GPU CVAR patches, got {patched_count[0]}"
 
           with open("build_logs/xenios_cvars.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(sorted(set(cvars_found))) + "\n")
