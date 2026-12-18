@@ -12,7 +12,7 @@ on:
           - O2
           - O1
       fps_mode:
-        description: "Дефолтный лимит FPS (переключается на лету через Documents/wolverine_env.txt)"
+        description: "Дефолтный лимит FPS (переключается на лету в Settings -> Frame Rate Limit или wolverine_env.txt)"
         required: true
         default: "60fps"
         type: choice
@@ -289,13 +289,13 @@ jobs:
           print(f"[OK] Patched deps/rexglue-sdk global operator new/delete overrides: {total}")
           PYEOF
 
-      - name: Run ReXGlue 0.13.1 codegen (60 FPS live unlock) & patch WolverineiOS (A19 60Hz + LateDrawable + env bridge + QoS + LiveContainer)
+      - name: Run ReXGlue 0.13.1 codegen (live 30/60 FPS unlock) & patch WolverineiOS (Settings FPS binding + remove Speedhack + A19 60Hz/LateDrawable + LiveContainer)
         env:
           FPS_MODE: ${{ github.event.inputs.fps_mode }}
         run: |
           set -euo pipefail
           python3 - << 'PYEOF'
-          import glob, os, re, shutil, subprocess, textwrap
+          import os, re, shutil, subprocess, textwrap
 
           audit = []
           fps_log = []
@@ -313,36 +313,44 @@ jobs:
           shutil.copy2(manifest_src, manifest_dst)
           orig_manifest = open(manifest_dst, encoding="utf-8").read()
 
-          fps_log.append(f"=== FPS_MODE: {fps_mode} (default WOLV_FPS_LIMIT={default_fps_num}) ===\n")
-          hook_lines = [ln for ln in orig_manifest.splitlines() if re.search(r"midasm|hook|fps|interval|8242495|82b4265", ln, re.I)]
-          fps_log.append("Existing manifest hook lines:\n" + ("\n".join(hook_lines) if hook_lines else "(none)") + "\n")
+          fps_log.append(f"=== FPS_MODE: {fps_mode} (default={default_fps_num} FPS) ===\n")
 
-          # 2. Добавляем midasm_hook на 0x8242495C -> jump 0x82424960 (анлок 60 FPS с переключением на лету)
-          hook_injected_in_manifest = False
-          if "8242495c" not in orig_manifest.lower():
-              if "[midasm_hooks]" in orig_manifest:
-                  patched_manifest = orig_manifest.replace(
-                      "[midasm_hooks]",
-                      '[midasm_hooks]\n"0x8242495c" = { name = "WolverineUnlock60Fps", jump_address = 0x82424960 }',
-                      1
-                  )
-              else:
-                  patched_manifest = orig_manifest.rstrip() + '\n\n[[midasm_hook]]\naddress = 0x8242495c\nname = "WolverineUnlock60Fps"\nafter_instruction = false\njump_address = 0x82424960\n'
-              with open(manifest_dst, "w", encoding="utf-8") as f:
-                  f.write(patched_manifest)
-              hook_injected_in_manifest = True
-              fps_log.append("[60FPS] Added midasm_hook at 0x8242495c -> jump_address 0x82424960\n")
-
+          # 2. Добавляем проверенный midasm_hook на 0x8242495C -> jump 0x82424960 (NOP инструкции лока 30 FPS).
+          #    Формат [[midasm_hook]] уже подтверждён codegen.log (генерирует WolverineUnlock60Fps() в wolverine_recomp.68.cpp).
+          #    Саму функцию определяем в game_fixes.cpp (без правок сгенерированных .cpp!).
+          import glob as _glob
           rexglue_bin = os.environ["REXGLUE_BIN"]
-          res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
-                               cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
+          gen_dir = os.path.join(w_dir, "local/generated/default")
 
-          if res.returncode != 0 and hook_injected_in_manifest:
-              fps_log.append(f"[WARN] codegen with 0x8242495c hook failed (rc={res.returncode}):\n{res.stderr[-1500:]}\n")
-              fps_log.append("[FALLBACK] Retrying codegen with original manifest...\n")
+          def has_emitted_hook():
+              for cf in _glob.glob(os.path.join(gen_dir, "*.cpp")):
+                  if "WolverineUnlock60Fps" in open(cf, encoding="utf-8", errors="ignore").read():
+                      return os.path.basename(cf)
+              return None
+
+          hook_injected = False
+          res = None
+          hook_candidates = [
+              ("[[midasm_hook]]", "\n\n[[midasm_hook]]\naddress = 0x8242495c\nname = \"WolverineUnlock60Fps\"\nafter_instruction = false\njump_address = 0x82424960\n"),
+              ("[[entrypoint.midasm_hook]]", "\n\n[[entrypoint.midasm_hook]]\naddress = 0x8242495c\nname = \"WolverineUnlock60Fps\"\nafter_instruction = false\njump_address = 0x82424960\n"),
+          ]
+          if "8242495c" not in orig_manifest.lower():
+              for tag, snippet in hook_candidates:
+                  with open(manifest_dst, "w", encoding="utf-8") as f:
+                      f.write(orig_manifest.rstrip() + snippet)
+                  res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
+                                       cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
+                  emitted_in = has_emitted_hook() if res.returncode == 0 else None
+                  if res.returncode == 0 and emitted_in:
+                      hook_injected = True
+                      fps_log.append(f"[60FPS] {tag} succeeded and emitted WolverineUnlock60Fps() in {emitted_in}\n")
+                      break
+                  fps_log.append(f"[WARN] {tag} did not emit hook (rc={res.returncode}, emitted={emitted_in})\n")
+
+          if not hook_injected:
+              fps_log.append("[FALLBACK] Running codegen with original manifest...\n")
               with open(manifest_dst, "w", encoding="utf-8") as f:
                   f.write(orig_manifest)
-              hook_injected_in_manifest = False
               res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
                                    cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
 
@@ -353,62 +361,80 @@ jobs:
               with open("build_logs/fps_patch.log", "w", encoding="utf-8") as f:
                   f.write("".join(fps_log))
               raise SystemExit(f"rexglue codegen failed with code {res.returncode}")
-          audit.append("[OK] WolverineiOS ReXGlue 0.13.1 codegen succeeded")
+          audit.append(f"[OK] ReXGlue 0.13.1 codegen succeeded (0x8242495c hook={'ON' if hook_injected else 'FALLBACK'})")
 
-          # 3. Runtime-переключаемый интервал кадров через WolverineGetFrameInterval() (1 = 60 FPS, 2 = 30 FPS)
-          gen_dir = os.path.join(w_dir, "local/generated/default")
-          cpp_files = sorted(glob.glob(os.path.join(gen_dir, "*.cpp")))
-          use_ppc_store = False
-          for cf in cpp_files[:15]:
-              sample = open(cf, encoding="utf-8", errors="ignore").read()
-              if "PPC_STORE_U8(" in sample:
-                  use_ppc_store = True
-                  break
-          store_stmt = "PPC_STORE_U8(0x82b42657u, WolverineGetFrameInterval());" if use_ppc_store else "base[0x82b42657u] = WolverineGetFrameInterval();"
-          fps_log.append(f"[60FPS] Selected runtime guest store: {store_stmt}\n")
+          # 3. Патчим game_fixes.cpp:
+          #    - Автоматически читаем точную сигнатуру extern void WolverineUnlock60Fps(...) из сгенерированных .cpp,
+          #      чтобы определение 100% совпало при линковке (0 шансов на Undefined symbol!)
+          #    - В REX_HOOK_RAW(sub_82B45838) пишем base[0x82b42657u] = WolverineGetFrameInterval() на лету (1 = 60 FPS, 2 = 30 FPS)
+          unlock_sig = "void WolverineUnlock60Fps()"
+          if hook_injected:
+              for cf in sorted(_glob.glob(os.path.join(gen_dir, "*.cpp"))):
+                  c_txt = open(cf, encoding="utf-8", errors="ignore").read()
+                  m_sig = re.search(r'extern\s+(void\s+WolverineUnlock60Fps\s*\([^)]*\))\s*;', c_txt)
+                  if m_sig:
+                      unlock_sig = m_sig.group(1).strip()
+                      fps_log.append(f"[60FPS] Matched exact generated hook signature: {unlock_sig}\n")
+                      break
 
-          decl_line = 'extern "C" unsigned char WolverineGetFrameInterval() noexcept;\n'
-          unlock_replaced = 0
-          frame_patched = 0
-          for cf in cpp_files:
-              txt = open(cf, encoding="utf-8", errors="replace").read()
-              changed = False
-              if "WolverineUnlock60Fps" in txt:
-                  new_txt, n1 = re.subn(
-                      r'\bWolverineUnlock60Fps\s*\([^;]*\)\s*;',
-                      f'{store_stmt} /* Live 30/60FPS hook: NOP 0x8242495c + [0x82b42657] */',
-                      txt
-                  )
-                  if n1 > 0:
-                      txt = new_txt
-                      unlock_replaced += n1
-                      changed = True
-                      idx = txt.find("Live 30/60FPS hook")
-                      if idx != -1:
-                          fps_log.append(f"[60FPS] Patched {os.path.basename(cf)}:\n{txt[max(0, idx-250):min(len(txt), idx+350)]}\n---\n")
-              if frame_patched == 0 and ("WolverineRenderQueueEmpty(" in txt or "WolverineQueryPolled(" in txt):
-                  target_hook = "WolverineRenderQueueEmpty" if "WolverineRenderQueueEmpty(" in txt else "WolverineQueryPolled"
-                  new_txt, n2 = re.subn(
-                      rf'(?=\b{target_hook}\s*\()',
-                      f'{store_stmt} /* 60FPS keepalive */ ',
-                      txt,
-                      count=1
-                  )
-                  if n2 > 0:
-                      txt = new_txt
-                      frame_patched += n2
-                      changed = True
-                      fps_log.append(f"[60FPS] Added per-frame keepalive before {target_hook} in {os.path.basename(cf)}\n")
-              if changed:
-                  if "WolverineGetFrameInterval" not in txt.splitlines()[0]:
-                      txt = decl_line + txt
-                  with open(cf, "w", encoding="utf-8") as f:
-                      f.write(txt)
+          gf_path = os.path.join(w_dir, "game_fixes.cpp")
+          gf_txt = open(gf_path, encoding="utf-8").read()
+          assert "REX_HOOK_RAW(sub_82B45838)" in gf_txt
+          assert "const uint32_t record = ctx.r3.u32;" in gf_txt
+          assert '#include "wolverine_pch.h"' in gf_txt
+          gf_txt = gf_txt.replace('#include "wolverine_pch.h"', '#include "wolverine_pch.h"\nextern "C" unsigned char WolverineGetFrameInterval() noexcept;', 1)
+          gf_txt = gf_txt.replace(
+              "const uint32_t record = ctx.r3.u32;",
+              "if (base) {\n    base[0x82b42657u] = WolverineGetFrameInterval();\n  }\n  const uint32_t record = ctx.r3.u32;",
+              1
+          )
+          gf_txt += f"\n// Mid-asm hook target at 0x8242495C (jumps over 30 FPS cap write to 0x82424960)\n{unlock_sig} {{}}\n"
+          with open(gf_path, "w", encoding="utf-8") as f:
+              f.write(gf_txt)
+          audit.append("[PATCH] Patched game_fixes.cpp (clean WolverineUnlock60Fps + live base[0x82b42657] updater in sub_82B45838)")
+          fps_log.append("[60FPS] game_fixes.cpp patched cleanly — zero edits to generated wolverine_recomp.*.cpp!\n")
 
-          fps_log.append(f"[60FPS] Summary: hook_0x8242495c_replaced={unlock_replaced}, frame_keepalive={frame_patched}\n")
-          audit.append(f"[PATCH] Runtime 30/60 FPS unlock injected (hook={unlock_replaced}, keepalive={frame_patched}, default={default_fps_num}fps)")
+          # 4. Патчим game_settings.mm:
+          #    - Привязываем переключатель Frame Rate Limit (Unlimited / 30 FPS / 60 FPS) напрямую к WolverineSetFrameLimitFromUI()
+          #    - Полностью убираем Game Speed (Cheat) из меню настроек (в AddSettingRow)
+          gs_path = os.path.join(w_dir, "ios-app/game_settings.mm")
+          gs_txt = open(gs_path, encoding="utf-8").read()
+          assert "void AddSettingRow(UIStackView* rows, NSString* title, UIControl* control) {" in gs_txt
+          assert "const Choice& choice = option.choices[index];" in gs_txt
 
-          # 4. Патчим xenith/metal-driver/build-ios.sh под AppleClang + A19
+          gs_txt = '#include <cstdlib>\nextern "C" void WolverineSetFrameLimitFromUI(int fps) noexcept;\n' + gs_txt
+          gs_txt = gs_txt.replace(
+              "void AddSettingRow(UIStackView* rows, NSString* title, UIControl* control) {",
+              'void AddSettingRow(UIStackView* rows, NSString* title, UIControl* control) {\n'
+              '  if ([title containsString:@"Game Speed"]) {\n'
+              '    return;\n'
+              '  }',
+              1
+          )
+          gs_txt = gs_txt.replace(
+              "const Choice& choice = option.choices[index];",
+              'const Choice& choice = option.choices[index];\n'
+              '    if (std::string_view(option.setting) == "gpu.frame_limit") {\n'
+              '      WolverineSetFrameLimitFromUI(std::atoi(choice.value));\n'
+              '    }',
+              1
+          )
+          with open(gs_path, "w", encoding="utf-8") as f:
+              f.write(gs_txt)
+          audit.append("[PATCH] Patched game_settings.mm (Frame Rate Limit bound live to 30/60 FPS unlock + removed Game Speed cheat)")
+
+          # 5. Патчим guest_hooks.mm: LiveContainer dladdr() вместо NSBundle.mainBundle.privateFrameworksPath
+          gh_path = os.path.join(w_dir, "ios-app/guest_hooks.mm")
+          gh_txt = open(gh_path, encoding="utf-8").read()
+          assert "NSBundle.mainBundle.privateFrameworksPath" in gh_txt
+          assert "#import <UIKit/UIKit.h>" in gh_txt
+          gh_txt = gh_txt.replace("#import <UIKit/UIKit.h>", "#import <UIKit/UIKit.h>\nNSString* ResolveWolverineFrameworksDir();", 1)
+          gh_txt = gh_txt.replace("NSBundle.mainBundle.privateFrameworksPath", "ResolveWolverineFrameworksDir()")
+          with open(gh_path, "w", encoding="utf-8") as f:
+              f.write(gh_txt)
+          audit.append("[PATCH] Patched guest_hooks.mm (LiveContainer dladdr for RexMetalSetPaused)")
+
+          # 6. Патчим xenith/metal-driver/build-ios.sh под AppleClang
           md_sh_path = os.path.join(x_dir, "metal-driver/build-ios.sh")
           md_sh = open(md_sh_path, encoding="utf-8").read()
           md_sh_new = md_sh.replace("sed 's/-std=gnu++20//'", "sed -E 's/-std=[^ ]+//g'")
@@ -423,7 +449,7 @@ jobs:
               f.write(md_sh_new)
           audit.append("[PATCH] Patched xenith/metal-driver/build-ios.sh")
 
-          # 5. Патчим wolverine_ios/ios-app/CMakeLists.txt под LiveContainer + QuartzCore/Metal для 60Hz/LateDrawable
+          # 7. Патчим wolverine_ios/ios-app/CMakeLists.txt под LiveContainer + QuartzCore/Metal
           w_cm_path = os.path.join(w_dir, "ios-app/CMakeLists.txt")
           w_cm = open(w_cm_path, encoding="utf-8").read()
           if '"@executable_path/Frameworks"' in w_cm:
@@ -433,8 +459,7 @@ jobs:
               )
           w_cm += "\n# LiveContainer Mach-O headerpad + QuartzCore/Metal for A19 60Hz lock & LateDrawable\n"
           w_cm += "if(TARGET wolverine)\n"
-          w_cm += "  target_link_options(wolverine PRIVATE \"-Wl,-headerpad_max_install_names\")\n"
-          w_cm += "  target_link_libraries(wolverine PRIVATE \"-framework QuartzCore\" \"-framework Metal\")\n"
+          w_cm += "  target_link_options(wolverine PRIVATE \"-Wl,-headerpad_max_install_names\" \"SHELL:-framework QuartzCore\" \"SHELL:-framework Metal\")\n"
           w_cm += "endif()\n"
           w_cm += "if(TARGET wolverine_remoteio)\n"
           w_cm += "  target_link_options(wolverine_remoteio PRIVATE \"-Wl,-headerpad_max_install_names\")\n"
@@ -443,54 +468,71 @@ jobs:
               f.write(w_cm)
           audit.append("[PATCH] Patched wolverine_ios/ios-app/CMakeLists.txt for LiveContainer + QuartzCore/Metal")
 
-          # 6. Патчим wolverine_ios/ios-app/main.mm (полный A19-пакет как в Naruto):
-          #    - Documents/wolverine_env.txt (живой конфиг как ios_env.txt, перебивает дефолты WolverineiOS)
-          #    - Прямой проброс флагов из wolverine_env.txt (WOLV_ASYNC_SHADERS, WOLV_AF_OVERRIDE, --cvar=val) в аргументы Metal-драйвера
-          #    - Жёсткий 60Hz CADisplayLink lock (без скачков ProMotion 48-120 Гц)
-          #    - CAMetalLayer LateDrawable (presentsWithTransaction=NO, triple-buffer maximumDrawableCount=3)
-          #    - QoS boost главного потока (QOS_CLASS_USER_INTERACTIVE -> P-ядра A19)
-          #    - WolverineGetFrameInterval() для живого переключения 30/60 FPS
-          #    - LiveContainer dladdr() Frameworks
+          # 8. Патчим wolverine_ios/ios-app/main.mm СТРОГО в глобальной области видимости (до `namespace {`):
+          #    - Objective-C категории CADisplayLink (60Hz lock) и CAMetalLayer (LateDrawable + triple-buffer)
+          #    - Живой конфиг Documents/wolverine_env.txt + синхронизация с UI настройкой Frame Rate Limit
+          #    - Автопоиск образа ISO или распакованной папки game_root/ (в корне Documents или Documents/Games/x-men-origins-wolverine)
+          #    - Включённый по умолчанию async shader compilation
+          #    - QoS P-core boost для главного потока
           w_main_path = os.path.join(w_dir, "ios-app/main.mm")
-          w_main_orig = open(w_main_path, encoding="utf-8").read()
-          opt_log.append("=== ORIGINAL WolverineiOS/ios-app/main.mm ===\n" + w_main_orig + "\n")
+          w_main = open(w_main_path, encoding="utf-8").read()
+          assert "\nnamespace {" in w_main, "Expected `namespace {` in main.mm"
 
-          w_main = w_main_orig
           extra_inc = "\n".join([
               "#import <Foundation/Foundation.h>",
               "#import <QuartzCore/QuartzCore.h>",
               "#import <Metal/Metal.h>",
               "#import <objc/runtime.h>",
+              "#import <dispatch/dispatch.h>",
+              "#include <atomic>",
+              "#include <cctype>",
               "#include <dlfcn.h>",
+              "#include <filesystem>",
               "#include <pthread/qos.h>",
               "#include <stdlib.h>",
-              "#include <string>",
-              "#include <vector>",
           ])
-          w_main = w_main.replace('#import <Foundation/Foundation.h>', extra_inc, 1)
+          w_main = w_main.replace("#import <Foundation/Foundation.h>", extra_inc, 1)
 
-          env_and_helpers = textwrap.dedent(f"""
+          global_objc_block = textwrap.dedent(f"""
+            static std::atomic<unsigned char> g_wolv_frame_interval{{{default_interval}}};
+
+            extern "C" unsigned char WolverineGetFrameInterval() noexcept {{
+              return g_wolv_frame_interval.load(std::memory_order_relaxed);
+            }}
+
+            extern "C" void WolverineSetFrameLimitFromUI(int fps) noexcept {{
+              // 0 = Unlimited, 60 = 60 FPS -> interval 1; 30 = 30 FPS -> interval 2
+              unsigned char interval = (fps > 0 && fps < 45) ? 2u : 1u;
+              g_wolv_frame_interval.store(interval, std::memory_order_relaxed);
+            }}
+
+            NSString* ResolveWolverineFrameworksDir() {{
+              Dl_info info{{}};
+              if (dladdr(reinterpret_cast<const void*>(&ResolveWolverineFrameworksDir), &info) && info.dli_fname) {{
+                NSString* selfPath = [NSString stringWithUTF8String:info.dli_fname];
+                NSString* dir = [selfPath stringByDeletingLastPathComponent];
+                if ([NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"]]) {{
+                  return dir;
+                }}
+                NSString* sub = [dir stringByAppendingPathComponent:@"Frameworks"];
+                if ([NSFileManager.defaultManager fileExistsAtPath:sub]) {{
+                  return sub;
+                }}
+              }}
+              return NSBundle.mainBundle.privateFrameworksPath ?: @"";
+            }}
+
             @interface CADisplayLink (WolvA19Lock60Hz)
             @end
 
             @implementation CADisplayLink (WolvA19Lock60Hz)
-            static float WolvTargetDisplayHz() {{
-              const char* fpsEnv = getenv("WOLV_FPS_LIMIT");
-              if (fpsEnv && *fpsEnv) {{
-                int v = atoi(fpsEnv);
-                if (v > 0 && v < 45) return 30.0f;
-              }}
-              return 60.0f;
-            }}
-
             - (void)wolv_addToRunLoop:(NSRunLoop*)runloop forMode:(NSRunLoopMode)mode {{
               const char* lock60 = getenv("WOLV_LOCK_60HZ");
               if (!lock60 || lock60[0] != '0') {{
-                float hz = WolvTargetDisplayHz();
                 if (@available(iOS 15.0, *)) {{
-                  self.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
+                  self.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
                 }} else {{
-                  self.preferredFramesPerSecond = (NSInteger)hz;
+                  self.preferredFramesPerSecond = 60;
                 }}
               }}
               [self wolv_addToRunLoop:runloop forMode:mode];
@@ -499,8 +541,7 @@ jobs:
             - (void)wolv_setPreferredFrameRateRange:(CAFrameRateRange)range API_AVAILABLE(ios(15.0)) {{
               const char* lock60 = getenv("WOLV_LOCK_60HZ");
               if (!lock60 || lock60[0] != '0') {{
-                float hz = WolvTargetDisplayHz();
-                range = CAFrameRateRangeMake(hz, hz, hz);
+                range = CAFrameRateRangeMake(60.0f, 60.0f, 60.0f);
               }}
               [self wolv_setPreferredFrameRateRange:range];
             }}
@@ -526,9 +567,39 @@ jobs:
             }}
             @end
 
-            namespace {{
-            __attribute__((constructor))
-            void WolverineA19Init() {{
+            static std::string ResolveWolverineGameRoot(const std::string& root) {{
+              namespace fs = std::filesystem;
+              const fs::path base(root);
+              const fs::path candidates[] = {{
+                  base / "game_root",
+                  base / "X-Men Origins - Wolverine.iso",
+                  base / "Games" / "x-men-origins-wolverine" / "game_root",
+                  base / "Games" / "x-men-origins-wolverine" / "X-Men Origins - Wolverine.iso",
+              }};
+              for (const auto& c : candidates) {{
+                std::error_code ec;
+                if (fs::is_directory(c, ec) && fs::exists(c / "default.xex", ec)) {{
+                  return c.string();
+                }}
+                if (fs::is_regular_file(c, ec)) {{
+                  return c.string();
+                }}
+              }}
+              // Фоллбек: любой .iso в корне Documents/
+              std::error_code ec;
+              for (const auto& entry : fs::directory_iterator(base, ec)) {{
+                if (entry.is_regular_file(ec)) {{
+                  std::string ext = entry.path().extension().string();
+                  for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                  if (ext == ".iso") {{
+                    return entry.path().string();
+                  }}
+                }}
+              }}
+              return (base / "X-Men Origins - Wolverine.iso").string();
+            }}
+
+            static void WolverineA19Init() {{
               @autoreleasepool {{
                 NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
                 NSString* docDir = docs.firstObject;
@@ -537,46 +608,28 @@ jobs:
                   NSFileManager* fm = NSFileManager.defaultManager;
                   if (![fm fileExistsAtPath:envPath]) {{
                     NSString* defCfg =
-                        @"# Wolverine iOS A19 MAX Performance Config (как ios_env.txt в Naruto — меняй в Файлах и перезапускай)\\n"
-                         "# WOLV_FPS_LIMIT: 60 (анлок 60 FPS) или 30 (сток Xbox 360)\\n"
-                         "WOLV_FPS_LIMIT={default_fps_num}\\n"
-                         "# WOLV_LOCK_60HZ: 1 = жёсткий CADisplayLink 60 Гц без скачков ProMotion 48-120 Гц\\n"
+                        @"# Wolverine iOS A19 MAX Config (как ios_env.txt в Naruto — меняй в Файлах и перезапускай)\\n"
+                         "# Лимит 30/60 FPS переключается прямо в меню игры Settings -> Frame Rate Limit!\\n"
+                         "# WOLV_LOCK_60HZ: 1 = жёсткий 60 Гц CADisplayLink без скачков ProMotion 48-120 Гц\\n"
                          "WOLV_LOCK_60HZ=1\\n"
-                         "# WOLV_LATE_DRAWABLE: 1 = presentsWithTransaction=NO + triple buffering (3 drawable) на A19 TBDR\\n"
+                         "# WOLV_LATE_DRAWABLE: 1 = presentsWithTransaction=NO + triple buffering (3 drawable)\\n"
                          "WOLV_LATE_DRAWABLE=1\\n"
-                         "# WOLV_QOS_BOOST: 1 = P-ядра (USER_INTERACTIVE) для main/PPC/GPU потоков, E-ядра для шейдеров\\n"
+                         "# WOLV_QOS_BOOST: 1 = P-ядра (USER_INTERACTIVE) для main и GPU Commands\\n"
                          "WOLV_QOS_BOOST=1\\n"
-                         "# WOLV_FAST_MATH: 1 = fast-math для Metal-шейдеров\\n"
-                         "WOLV_FAST_MATH=1\\n"
-                         "# WOLV_ASYNC_SHADERS: 1 = принудительно включить фоновую компиляцию шейдеров (перебивает false)\\n"
-                         "WOLV_ASYNC_SHADERS=1\\n"
-                         "# WOLV_AF_OVERRIDE: 0 = выключить принудительную анизотропку (разгружает GPU A19)\\n"
-                         "WOLV_AF_OVERRIDE=0\\n"
-                         "# --- Дополнительные флаги XeniOS Metal (убери # перед нужной строкой) ---\\n"
-                         "# Уже зашиты в A19 драйвер по умолчанию: render_target_path=performance, readback_resolve=none,\\n"
-                         "# readback_memexport=false, occlusion_query_enable=false, anisotropic_override=0,\\n"
-                         "# async_shader_compilation=true, postprocess_scaling_and_sharpening=cas (0.35), vsync=false\\n"
-                         "# Снизить разрешение до 640x480 для стабильных 60 FPS в замесах:\\n"
-                         "# --internal_display_resolution=0\\n"
-                         "# Или кастомные 960x540 (0.75x от 720p, как DRS в Наруто):\\n"
-                         "# --internal_display_resolution=17\\n"
-                         "# --internal_display_resolution_x=960\\n"
-                         "# --internal_display_resolution_y=540\\n"
-                         "# Апскейлер MetalFX вместо CAS (если хочется мягче картинку на низком разрешении):\\n"
-                         "# --metal_presenter_use_metalfx=true\\n";
+                         "# Уже зашито в A19 FastGPU XeniOS Metal драйвер:\\n"
+                         "#   readback_resolve=false, gamma_render_target_as_unorm16=false, anisotropic_override=0,\\n"
+                         "#   metal_finite_multiply=false, alu_round_toward_zero=false, alu_rtz_draw_exact=false,\\n"
+                         "#   spirv_disable_signed_zero_inf_nan_preserve=true, spirv_disable_rounding_mode_rte=true,\\n"
+                         "#   precise_interpolation=false, memexport_await_pixel_exports=false,\\n"
+                         "#   metal_compile_thread_qos=utility (E-cores), async_shader_compilation=true\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
                   if (content.length > 0) {{
-                    NSMutableArray<NSString*>* extraFlags = [NSMutableArray array];
                     NSCharacterSet* ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
                     for (NSString* rawLine in [content componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {{
                       NSString* line = [rawLine stringByTrimmingCharactersInSet:ws];
                       if (line.length == 0 || [line hasPrefix:@"#"] || [line hasPrefix:@";"]) continue;
-                      if ([line hasPrefix:@"--"]) {{
-                        [extraFlags addObject:line];
-                        continue;
-                      }}
                       NSRange eq = [line rangeOfString:@"="];
                       if (eq.location == NSNotFound || eq.location == 0) continue;
                       NSString* key = [[line substringToIndex:eq.location] stringByTrimmingCharactersInSet:ws];
@@ -585,20 +638,31 @@ jobs:
                         setenv(key.UTF8String, val.UTF8String, 1);
                       }}
                     }}
-                    if (extraFlags.count > 0) {{
-                      NSString* joined = [extraFlags componentsJoinedByString:@"|"];
-                      setenv("WOLV_METAL_OPTS", joined.UTF8String, 1);
-                    }}
                   }}
                 }}
 
-                // 1. P-core QoS для главного потока A19
+                // Синхронизируем стартовый 30/60 FPS анлок с сохранённой настройкой Settings -> Frame Rate Limit
+                NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
+                NSString* savedFps = [ud stringForKey:@"ReXGlue.gpu.frame_limit"];
+                if (savedFps.length > 0) {{
+                  WolverineSetFrameLimitFromUI(savedFps.intValue);
+                }} else {{
+                  const char* e = getenv("WOLV_FPS_LIMIT");
+                  int defFps = (e && *e) ? atoi(e) : {default_fps_num};
+                  WolverineSetFrameLimitFromUI(defFps);
+                  [ud setObject:[NSString stringWithFormat:@"%d", defFps] forKey:@"ReXGlue.gpu.frame_limit"];
+                }}
+
+                // По умолчанию выключаем принудительную анизотропку, если пользователь не выставлял её сам
+                if (![ud stringForKey:@"ReXGlue.gpu.anisotropic_override"]) {{
+                  [ud setObject:@"0" forKey:@"ReXGlue.gpu.anisotropic_override"];
+                }}
+
                 const char* qos = getenv("WOLV_QOS_BOOST");
                 if (!qos || qos[0] != '0') {{
                   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
                 }}
 
-                // 2. Swizzle CADisplayLink (жёсткий 60Hz) и CAMetalLayer (LATE_DRAWABLE + triple-buffer)
                 static dispatch_once_t swizzleOnce;
                 dispatch_once(&swizzleOnce, ^{{
                   auto swizzle = [](Class cls, SEL origSel, SEL altSel) {{
@@ -614,117 +678,33 @@ jobs:
                 }});
               }}
             }}
-
-            [[maybe_unused]] void WolverineUpsertArg(std::vector<std::string>& args, const std::string& flag) {{
-              auto eq = flag.find('=');
-              if (eq != std::string::npos) {{
-                std::string prefix = flag.substr(0, eq + 1);
-                for (auto& a : args) {{
-                  if (a.rfind(prefix, 0) == 0) {{
-                    a = flag;
-                    return;
-                  }}
-                }}
-              }}
-              args.push_back(flag);
-            }}
-
-            [[maybe_unused]] void WolverineApplyEnvRendererOptions(std::vector<std::string>& args) {{
-              const char* asyncEnv = getenv("WOLV_ASYNC_SHADERS");
-              if (!asyncEnv || asyncEnv[0] != '0') {{
-                WolverineUpsertArg(args, "--async_shader_compilation=true");
-              }}
-              const char* afEnv = getenv("WOLV_AF_OVERRIDE");
-              if (afEnv && *afEnv) {{
-                WolverineUpsertArg(args, std::string("--anisotropic_override=") + afEnv);
-              }} else {{
-                WolverineUpsertArg(args, "--anisotropic_override=0");
-              }}
-              const char* extra = getenv("WOLV_METAL_OPTS");
-              if (extra && *extra) {{
-                std::string s(extra);
-                size_t pos = 0;
-                while (pos < s.size()) {{
-                  size_t bar = s.find('|', pos);
-                  std::string tok = (bar == std::string::npos) ? s.substr(pos) : s.substr(pos, bar - pos);
-                  if (tok.rfind("--", 0) == 0) {{
-                    WolverineUpsertArg(args, tok);
-                  }}
-                  if (bar == std::string::npos) break;
-                  pos = bar + 1;
-                }}
-              }}
-            }}
-            }}  // namespace
-
-            extern "C" unsigned char WolverineGetFrameInterval() noexcept {{
-              static unsigned char cached = []() -> unsigned char {{
-                const char* e = getenv("WOLV_FPS_LIMIT");
-                if (e && *e) {{
-                  int v = atoi(e);
-                  if (v >= 45) return 1u;
-                  if (v > 0) return 2u;
-                }}
-                return {default_interval};
-              }}();
-              return cached;
-            }}
-
-            NSString* ResolveWolverineFrameworksDir() {{
-              Dl_info info{{}};
-              if (dladdr(reinterpret_cast<const void*>(&ResolveWolverineFrameworksDir), &info) && info.dli_fname) {{
-                NSString* selfPath = [NSString stringWithUTF8String:info.dli_fname];
-                NSString* dir = [selfPath stringByDeletingLastPathComponent];
-                if ([NSFileManager.defaultManager fileExistsAtPath:[dir stringByAppendingPathComponent:@"librexgpu-xenos-metal.dylib"]]) {{
-                  return dir;
-                }}
-                NSString* sub = [dir stringByAppendingPathComponent:@"Frameworks"];
-                if ([NSFileManager.defaultManager fileExistsAtPath:sub]) {{
-                  return sub;
-                }}
-              }}
-              return NSBundle.mainBundle.privateFrameworksPath ?: @"";
-            }}
           """)
-          assert "void AppendGraphicsDriver(" in w_main
-          w_main = w_main.replace("void AppendGraphicsDriver(", env_and_helpers + "\nvoid AppendGraphicsDriver(", 1)
-          w_main = w_main.replace("NSBundle.mainBundle.privateFrameworksPath", "ResolveWolverineFrameworksDir()")
 
-          # Автоматически подключаем WolverineApplyEnvRendererOptions(...) в конец AppendGraphicsDriver, если оно принимает std::vector<std::string>&
-          m_agd = re.search(
-              r'void\s+AppendGraphicsDriver\s*\(\s*std::vector<std::string>\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\b[^)]*\)\s*\{',
-              w_main
+          # Сначала заменяем NSBundle.mainBundle.privateFrameworksPath в исходном main.mm,
+          # и только ПОТОМ вставляем global_objc_block (чтобы fallback внутри ResolveWolverineFrameworksDir не стал рекурсией!)
+          w_main = w_main.replace("NSBundle.mainBundle.privateFrameworksPath", "ResolveWolverineFrameworksDir()")
+          w_main = w_main.replace("\nnamespace {", "\n" + global_objc_block + "\nnamespace {", 1)
+          # По умолчанию включаем фоновую компиляцию шейдеров (тумблер в Settings всё равно работает)
+          w_main = w_main.replace(
+              "background_shaders::Enabled(wolverine::kBackgroundByDefault)",
+              "background_shaders::Enabled(true)"
           )
-          if m_agd:
-              vec_name = m_agd.group(1)
-              idx_b = m_agd.end() - 1
-              bdepth = 0
-              end_b = -1
-              for p in range(idx_b, len(w_main)):
-                  if w_main[p] == '{':
-                      bdepth += 1
-                  elif w_main[p] == '}':
-                      bdepth -= 1
-                      if bdepth == 0:
-                          end_b = p
-                          break
-              if end_b != -1:
-                  w_main = w_main[:end_b] + f"\n  WolverineApplyEnvRendererOptions({vec_name});\n" + w_main[end_b:]
-                  audit.append(f"[PATCH] Hooked WolverineApplyEnvRendererOptions({vec_name}) inside AppendGraphicsDriver()")
-                  opt_log.append(f"[ENV-BRIDGE] Hooked AppendGraphicsDriver(std::vector<std::string>& {vec_name})\n")
-          else:
-              opt_log.append("[ENV-BRIDGE] AppendGraphicsDriver signature did not match std::vector<std::string>& (will rely on shim/cvar bridge)\n")
+          # Вызываем WolverineA19Init() в самом начале main() внутри @autoreleasepool (после полной инициализации контейнера LiveContainer)
+          assert "int main(int argc, char** argv) {\n  @autoreleasepool {" in w_main
+          w_main = w_main.replace(
+              "int main(int argc, char** argv) {\n  @autoreleasepool {",
+              "int main(int argc, char** argv) {\n  @autoreleasepool {\n    WolverineA19Init();",
+              1
+          )
+          # Автопоиск ISO или распакованной папки game_root/
+          w_main = w_main.replace(
+              '"--title.game_root=" + root + "/X-Men Origins - Wolverine.iso",',
+              '"--title.game_root=" + ResolveWolverineGameRoot(root),'
+          )
 
           with open(w_main_path, "w", encoding="utf-8") as f:
               f.write(w_main)
-          audit.append("[PATCH] Patched wolverine_ios/ios-app/main.mm (A19 60Hz + LateDrawable + wolverine_env.txt + QoS + 60FPS + dladdr)")
-
-          # Дампим game_settings.mm, guest_hooks.mm и game_fixes.cpp для полного аудита
-          for extra_rel in ("ios-app/game_settings.mm", "ios-app/guest_hooks.mm", "game_fixes.cpp"):
-              ep = os.path.join(w_dir, extra_rel)
-              if os.path.isfile(ep):
-                  etxt = open(ep, encoding="utf-8", errors="ignore").read()
-                  opt_log.append(f"\n=== WolverineiOS/{extra_rel} ({len(etxt)} bytes) ===\n" + etxt[:8000] + "\n")
+          audit.append("[PATCH] Patched main.mm at global scope (60Hz CADisplayLink + LateDrawable + Settings FPS sync + game_root auto-detect + async shaders ON)")
 
           out = "\n".join(audit)
           print(out)
@@ -736,7 +716,7 @@ jobs:
               f.write("".join(opt_log))
           PYEOF
 
-      - name: Restore cached A19 ReXGlue 0.13.1 iOS runtime (A19 CPU + P-core QoS + LiveContainer)
+      - name: Restore cached A19 ReXGlue 0.13.1 iOS runtime (A19 CPU + LiveContainer)
         id: cache-rexglue-wolverine
         uses: actions/cache/restore@v4
         with:
@@ -772,9 +752,7 @@ jobs:
           python3 - << 'PYEOF'
           import os, re
           rex_src = "workspace/x-men-origins-wolverine/local/rexglue-source"
-          opt_lines = ["\n=== A19 ReXGlue Runtime Patches ===\n"]
 
-          # 1. LiveContainer dlopen() dladdr fallback
           dynlib_path = os.path.join(rex_src, "src/base/dynlib_posix.cpp")
           if os.path.isfile(dynlib_path):
               txt = open(dynlib_path, encoding="utf-8", errors="replace").read()
@@ -815,33 +793,6 @@ jobs:
                           f.write(before + helper + new_after)
                       print(f"[OK] Patched {count} dlopen() call(s) in {dynlib_path}")
 
-          # 2. A19 P-core QoS для всех гостевых Xbox 360 PPC потоков в XThread::Execute() (убирает ~200ms/s ожидания ядра)
-          xthread_qos_done = False
-          for dp, _, fns in os.walk(os.path.join(rex_src, "src/kernel")):
-              for fn in sorted(fns):
-                  if fn == "xthread.cpp":
-                      fp = os.path.join(dp, fn)
-                      txt = open(fp, encoding="utf-8", errors="replace").read()
-                      m = re.search(r'(void\s+XThread::Execute\s*\(\s*\)\s*\{)', txt)
-                      if m and "WOLV_QOS_BOOST" not in txt:
-                          inject = (
-                              "\n#if defined(__APPLE__)\n"
-                              "  if (const char* q = std::getenv(\"WOLV_QOS_BOOST\"); !q || q[0] != '0') {\n"
-                              "    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);\n"
-                              "  }\n"
-                              "#endif\n"
-                          )
-                          hdr = "#if defined(__APPLE__)\n#include <pthread/qos.h>\n#endif\n#include <cstdlib>\n"
-                          with open(fp, "w", encoding="utf-8") as f:
-                              f.write(hdr + txt[:m.end()] + inject + txt[m.end():])
-                          xthread_qos_done = True
-                          msg = f"[PATCH-QOS] Boosted guest PPC XThread::Execute() to P-cores (USER_INTERACTIVE) in {fp}"
-                          print(msg)
-                          opt_lines.append(msg + "\n")
-          if not xthread_qos_done:
-              opt_lines.append("[INFO] XThread::Execute() signature not matched in rexglue src/kernel\n")
-
-          # 3. Отключаем глобальные перегрузки operator new/delete для совместимости с LiveContainer libc++
           def disable_global_new_delete(src):
               n = len(src)
               in_code = [True] * n
@@ -999,8 +950,6 @@ jobs:
                               log_lines.append(msg + "\n")
           with open("build_logs/host_alloc_patch.log", "a", encoding="utf-8") as f:
               f.write("".join(log_lines) + f"\nTotal disabled overrides: {total_removed}\n")
-          with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
-              f.write("".join(opt_lines))
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -1055,12 +1004,12 @@ jobs:
             workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
           key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v3-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
-      - name: Restore cached A19 Max XeniOS Metal driver (v6-a19-max-lc)
+      - name: Restore cached A19 FastGPU XeniOS Metal driver (v7-a19-fastgpu-lc)
         id: cache-xenith-metal
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v6-a19-${{ env.A19_CPU }}-max-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v7-a19-${{ env.A19_CPU }}-fastgpu-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         id: check-xenith-metal
@@ -1078,7 +1027,7 @@ jobs:
             rm -rf workspace/xenith/local/xenios-gpu/ios
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
-            echo "[OK] Cached A19 Max Metal driver ABI clean."
+            echo "[OK] Cached A19 FastGPU Metal driver ABI clean."
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -1092,7 +1041,7 @@ jobs:
           fi
           sudo xcodebuild -downloadComponent MetalToolchain
 
-      - name: Build A19 Max XeniOS Metal driver (TBDR perf + CAS + no-readback + no-residency-cliff + QoS + FastMath + A19)
+      - name: Build A19 FastGPU XeniOS Metal driver (10 real Apple GPU ALU/BW/QoS CVAR patches)
         if: ${{ steps.check-xenith-metal.outputs.ready != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1120,28 +1069,39 @@ jobs:
             git -C deps/XeniOS apply "$PWD/$patch" || echo "::warning::Patch $(basename "$patch") already applied or skipped"
           done
 
-          # Применяем полный A19 / Naruto-style пакет оптимизаций к XeniOS Metal + дампим все CVARs и ключевые файлы для v2
+          # Применяем 10 РЕАЛЬНЫХ подтверждённых по xenios_cvars.txt GPU/ALU/BW/QoS оптимизаций для Apple A18/A19
           python3 - << 'PYEOF'
           import os, re
 
-          opt_lines = ["\n================ A19 MAX XeniOS METAL OPTIMIZATION AUDIT ================\n"]
+          opt_lines = ["\n================ A19 FASTGPU XeniOS METAL OPTIMIZATION AUDIT ================\n"]
           cvars_found = []
 
-          # 1. Патчим дефолты подтверждённых GPU/Metal CVARs на профиль максимума FPS для Apple A19 TBDR
+          # Точные имена и типы CVARs из XeniOS 0761cac (подтверждены дампом xenios_cvars.txt):
           cvar_overrides = {
-              "render_target_path": '"performance"',
-              "render_target_path_metal": '"performance"',
-              "readback_resolve": '"none"',
-              "readback_memexport": "false",
-              "occlusion_query_enable": "false",
-              "async_shader_compilation": "true",
+              # 1. Убираем GPU->CPU синхронизации readback (было true!)
+              "readback_resolve": "false",
+              # 2. Режем пропускную способность гамма-буфера вдвое: 8-bit sRGB вместо 16-bit UNORM (было true!)
+              "gamma_render_target_as_unorm16": "false",
+              # 3. Убираем программную эмуляцию 0*inf=0 на КАЖДОМ умножении в шейдерах (главный прирост ALU на Apple GPU!)
+              "metal_finite_multiply": "false",
+              "metal_finite_multiply_general_fallback": "false",
+              # 4. Убираем дорогую эмуляцию RTZ-округления и строгий IEEE NaN/Inf/RTE (аналог -ffast-math для spirv2air -> Apple AIR)
+              "alu_round_toward_zero": "false",
+              "alu_rtz_draw_exact": "false",
+              "spirv_disable_signed_zero_inf_nan_preserve": "true",
+              "spirv_disable_rounding_mode_rte": "true",
+              # 5. Быстрая аппаратная интерполяция фрагментов
+              "precise_interpolation": "false",
+              # 6. Убираем ожидание pixel memexport
+              "memexport_await_pixel_exports": "false",
+              # 7. Убираем принудительную анизотропку (экономия bandwidth)
               "anisotropic_override": "0",
-              "metal_prebuild_stored_pipelines": "true",
-              "metal_shader_disk_cache": "true",
+              # 8. Компиляцию шейдеров выносим на E-ядра (utility QoS), чтобы не отбирать P-ядра у игры и GPU Commands
+              "metal_compile_thread_qos": '"utility"',
+              # 9. Базовые настройки TBDR + async shaders + кэш
+              "render_target_path": '"performance"',
+              "async_shader_compilation": "true",
               "store_shaders": "true",
-              "vsync": "false",
-              "postprocess_scaling_and_sharpening": '"cas"',
-              "postprocess_ffx_cas_additional_sharpness": "0.35",
               "clear_memory_page_state": "false",
               "gpu_allow_invalid_fetch_constants": "true",
           }
@@ -1150,88 +1110,49 @@ jobs:
               r'\b(DEFINE_(?:bool|string|int32|uint32|double|float))\(\s*([A-Za-z0-9_]+)\s*,\s*([^,\n]+)\s*,'
           )
 
-          def patch_cvars_in_file(fp):
-              txt = open(fp, encoding="utf-8", errors="replace").read()
-              rel = os.path.relpath(fp, "deps/XeniOS")
-              changed = False
-
-              def repl(m):
-                  nonlocal changed
-                  macro, name, old_val = m.group(1), m.group(2), m.group(3).strip()
-                  cvars_found.append(f"{name} ({macro}, default={old_val})  [{rel}]")
-                  new_val = cvar_overrides.get(name)
-                  # Избегаем Apple Silicon MTLResidencySet slow-path (как RESIDENCY_SET=0 в Naruto)
-                  if new_val is None and macro == "DEFINE_bool" and "residency" in name.lower():
-                      new_val = "false"
-                  if new_val is None:
-                      return m.group(0)
-                  if macro == "DEFINE_bool" and new_val not in ("true", "false"):
-                      return m.group(0)
-                  if macro == "DEFINE_string" and not (new_val.startswith('"') and new_val.endswith('"')):
-                      return m.group(0)
-                  if macro in ("DEFINE_int32", "DEFINE_uint32") and not re.fullmatch(r'-?\d+[uU]?', new_val):
-                      return m.group(0)
-                  if macro in ("DEFINE_double", "DEFINE_float") and not re.fullmatch(r'-?\d+(?:\.\d+)?[fF]?', new_val):
-                      return m.group(0)
-                  if old_val == new_val:
-                      opt_lines.append(f"[CVAR-OK] {name} already {new_val} ({rel})\n")
-                      return m.group(0)
-                  changed = True
-                  opt_lines.append(f"[CVAR-PATCH] {name}: {old_val} -> {new_val} ({rel})\n")
-                  return f"{macro}({name}, {new_val},"
-
-              new_txt = cvar_pat.sub(repl, txt)
-              if changed:
-                  with open(fp, "w", encoding="utf-8") as f:
-                      f.write(new_txt)
-
+          patched_count = 0
           for sub in ("deps/XeniOS/src/xenia/gpu", "deps/XeniOS/src/xenia/ui/metal"):
               if not os.path.isdir(sub):
                   continue
               for dp, _, fns in os.walk(sub):
                   for fn in sorted(fns):
-                      if fn.endswith((".cc", ".cpp", ".mm", ".h")):
-                          patch_cvars_in_file(os.path.join(dp, fn))
-
-          # 2. Fast-Math для Metal-шейдеров
-          fastmath_hits = 0
-          for sub in ("deps/XeniOS/src/xenia/gpu/metal", "deps/XeniOS/src/xenia/ui/metal"):
-              if not os.path.isdir(sub):
-                  continue
-              for dp, _, fns in os.walk(sub):
-                  for fn in sorted(fns):
-                      if not fn.endswith((".cc", ".cpp", ".mm")):
+                      if not fn.endswith((".cc", ".cpp", ".mm", ".h")):
                           continue
                       fp = os.path.join(dp, fn)
                       txt = open(fp, encoding="utf-8", errors="replace").read()
                       rel = os.path.relpath(fp, "deps/XeniOS")
-                      if any(k in txt for k in ("fastMath", "FastMath", "MTLCompileOptions", "mathMode", "spirv2air", "ResidencySet")):
-                          for ln in txt.splitlines():
-                              if any(k in ln for k in ("fastMath", "FastMath", "MTLCompileOptions", "mathMode", "spirv2air", "halfPacking", "ResidencySet")):
-                                  opt_lines.append(f"[METAL-INFO] {rel}: {ln.strip()[:160]}\n")
-                      new_txt, c1 = re.subn(
-                          r'setFastMathEnabled\(\s*false\s*\)',
-                          'setFastMathEnabled(!std::getenv("WOLV_FAST_MATH") || std::getenv("WOLV_FAST_MATH")[0] != \'0\')',
-                          txt
-                      )
-                      new_txt, c2 = re.subn(
-                          r'\.fastMathEnabled\s*=\s*NO\s*;',
-                          '.fastMathEnabled = (!getenv("WOLV_FAST_MATH") || getenv("WOLV_FAST_MATH")[0] != \'0\') ? YES : NO;',
-                          new_txt
-                      )
-                      if c1 + c2 > 0:
-                          if c1 > 0 and "#include <cstdlib>" not in new_txt:
-                              new_txt = "#include <cstdlib>\n" + new_txt
-                          if c2 > 0 and "#include <stdlib.h>" not in new_txt and "#include <cstdlib>" not in new_txt:
-                              new_txt = "#include <stdlib.h>\n" + new_txt
+                      changed = False
+
+                      def repl(m):
+                          nonlocal changed, patched_count
+                          macro, name, old_val = m.group(1), m.group(2), m.group(3).strip()
+                          cvars_found.append(f"{name} ({macro}, default={old_val})  [{rel}]")
+                          new_val = cvar_overrides.get(name)
+                          if new_val is None:
+                              return m.group(0)
+                          if name == "metal_compile_thread_qos" and '"utility"' not in txt:
+                              opt_lines.append(f"[CVAR-SKIP] {name}: 'utility' not referenced in {rel}, keeping {old_val}\n")
+                              return m.group(0)
+                          if macro == "DEFINE_bool" and new_val not in ("true", "false"):
+                              return m.group(0)
+                          if macro == "DEFINE_string" and not (new_val.startswith('"') and new_val.endswith('"')):
+                              return m.group(0)
+                          if macro in ("DEFINE_int32", "DEFINE_uint32") and not re.fullmatch(r'-?\d+[uU]?', new_val):
+                              return m.group(0)
+                          if old_val == new_val:
+                              opt_lines.append(f"[CVAR-OK] {name} already {new_val} ({rel})\n")
+                              return m.group(0)
+                          changed = True
+                          patched_count += 1
+                          opt_lines.append(f"[CVAR-PATCH] {name}: {old_val} -> {new_val} ({rel})\n")
+                          return f"{macro}({name}, {new_val},"
+
+                      new_txt = cvar_pat.sub(repl, txt)
+                      if changed:
                           with open(fp, "w", encoding="utf-8") as f:
                               f.write(new_txt)
-                          fastmath_hits += c1 + c2
-                          opt_lines.append(f"[PATCH-FASTMATH] Enabled WOLV_FAST_MATH in {rel} ({c1+c2} site(s))\n")
-          opt_lines.append(f"[SUMMARY] FastMath sites patched: {fastmath_hits}\n")
 
-          # 3. QoS P-core boost на рабочем потоке GPU Commands (убирает задержку планировщика)
-          qos_patched = False
+          # QoS P-core boost на рабочем потоке GPU Commands (WorkerThreadMain)
           for cand_rel in ("src/xenia/gpu/command_processor.cc", "src/xenia/gpu/metal/metal_command_processor.cc"):
               fp = os.path.join("deps/XeniOS", cand_rel)
               if not os.path.isfile(fp):
@@ -1246,47 +1167,20 @@ jobs:
                       "  }\n"
                       "#endif\n"
                   )
-                  new_txt = txt[:m.end()] + inject + txt[m.end():]
                   hdr = "#if defined(__APPLE__)\n#include <pthread/qos.h>\n#endif\n#include <cstdlib>\n"
-                  new_txt = hdr + new_txt
                   with open(fp, "w", encoding="utf-8") as f:
-                      f.write(new_txt)
-                  qos_patched = True
+                      f.write(hdr + txt[:m.end()] + inject + txt[m.end():])
                   opt_lines.append(f"[PATCH-QOS] Added QOS_CLASS_USER_INTERACTIVE in {cand_rel}::WorkerThreadMain\n")
                   break
-          if not qos_patched:
-              opt_lines.append("[INFO] WorkerThreadMain signature not matched directly (main + XThread QoS still active)\n")
 
-          # 4. Логируем shim, metal_presenter.mm, metal_render_target_cache.h и metal_shader.cc для возможного v2 (SHADOW_SCALE / custom DRS)
-          shim_dir = "workspace/xenith/metal-driver/shim"
-          if os.path.isdir(shim_dir):
-              opt_lines.append("\n=== metal-driver/shim inventory ===\n")
-              for dp, _, fns in os.walk(shim_dir):
-                  for fn in sorted(fns):
-                      if fn.endswith((".cc", ".cpp", ".mm", ".h")) and "stb_" not in fn:
-                          fp = os.path.join(dp, fn)
-                          stxt = open(fp, encoding="utf-8", errors="replace").read()
-                          rel = os.path.relpath(fp, shim_dir)
-                          opt_lines.append(f"--- shim/{rel} ({len(stxt)} bytes) ---\n")
-                          if any(k in stxt.lower() for k in ("renderer options", "cvar", "async_shader", "metal_presenter")):
-                              opt_lines.append(stxt[:6000] + "\n")
-
-          for inspect_rel in (
-              "src/xenia/ui/metal/metal_presenter.mm",
-              "src/xenia/gpu/metal/metal_render_target_cache.h",
-              "src/xenia/gpu/metal/metal_shader.cc",
-          ):
-              ip = os.path.join("deps/XeniOS", inspect_rel)
-              if os.path.isfile(ip):
-                  itxt = open(ip, encoding="utf-8", errors="replace").read()
-                  opt_lines.append(f"\n=== XeniOS/{inspect_rel} (first 3500 chars) ===\n" + itxt[:3500] + "\n")
+          opt_lines.append(f"[SUMMARY] Total XeniOS GPU CVAR defaults patched: {patched_count}\n")
+          assert patched_count >= 8, f"Expected >=8 GPU CVAR patches, got {patched_count}"
 
           with open("build_logs/xenios_cvars.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(sorted(set(cvars_found))) + "\n")
           with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
               f.write("".join(opt_lines))
-          print("".join(opt_lines[:45]))
-          print(f"[OK] Discovered {len(set(cvars_found))} XeniOS GPU/Metal CVARs")
+          print("".join(opt_lines))
           PYEOF
 
           (
@@ -1393,20 +1287,20 @@ jobs:
             echo "::error::librexgpu-xenos-metal.dylib привязан к operator new/delete из librex*!"
             exit 1
           fi
-          echo "[OK] Built A19 Max librexgpu-xenos-metal.dylib cleanly."
+          echo "[OK] Built A19 FastGPU librexgpu-xenos-metal.dylib cleanly."
 
           rm -rf deps/XeniOS
           df -h
 
-      - name: Save A19 Max XeniOS Metal driver cache
+      - name: Save A19 FastGPU XeniOS Metal driver cache
         if: ${{ steps.check-xenith-metal.outputs.ready != 'true' && success() }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v6-a19-${{ env.A19_CPU }}-max-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v7-a19-${{ env.A19_CPU }}-fastgpu-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
-      - name: Build standalone A19 Max WolverineiOS app (no Xenith launcher)
+      - name: Build standalone A19 FastGPU WolverineiOS app (no Xenith launcher)
         run: |
           set -euo pipefail
           W_DIR="$PWD/workspace/x-men-origins-wolverine"
@@ -1419,7 +1313,6 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
             -DCMAKE_CXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
             -DCMAKE_OBJCXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math" \
             -DREXGLUE_RECOMP_OPTIMIZATION="${{ github.event.inputs.recomp_opt }}" \
@@ -1434,12 +1327,12 @@ jobs:
           else
             JOBS=$(( NCPU > 3 ? 3 : NCPU ))
           fi
-          echo "Building standalone A19 Max ($A19_CPU) WolverineiOS (${{ github.event.inputs.recomp_opt }}, ${{ github.event.inputs.fps_mode }}) with $JOBS parallel jobs..."
+          echo "Building standalone A19 FastGPU ($A19_CPU) WolverineiOS (${{ github.event.inputs.recomp_opt }}, ${{ github.event.inputs.fps_mode }}) with $JOBS parallel jobs..."
           cmake --build "$W_DIR/local/build-ios" --parallel "$JOBS" \
             2>&1 | tee build_logs/wolverine_build.log
           df -h
 
-      - name: Package unsigned standalone A19 Max Wolverine-iOS.ipa (LiveContainer RPATH + ABI audit)
+      - name: Package unsigned standalone A19 FastGPU Wolverine-iOS.ipa (LiveContainer RPATH + ABI audit)
         run: |
           set -euo pipefail
           W_DIR="$PWD/workspace/x-men-origins-wolverine"
@@ -1459,9 +1352,8 @@ jobs:
           cp -R "$APP_BUNDLE" "dist/Payload/$APP_NAME"
           mkdir -p "dist/Payload/$APP_NAME/Frameworks"
 
-          # Гарантируем, что все нужные .dylib (ReXGlue, SDL3, Metal, RemoteIO) лежат внутри Frameworks/
           for dl in "$REX_OUT"/*.dylib "$METAL_DYLIB" "$W_DIR"/local/build-ios/librexapu-remoteio.dylib; do
-            if [ -f "$dl" ]; then
+            if [ -f "$dl" ] && [ ! -L "$dl" ]; then
               bn=$(basename "$dl")
               if [ ! -f "dist/Payload/$APP_NAME/Frameworks/$bn" ]; then
                 cp -a "$dl" "dist/Payload/$APP_NAME/Frameworks/$bn"
@@ -1552,7 +1444,6 @@ jobs:
                       return
                   raise SystemExit(f"install_name_tool failed ({args}): {err}")
 
-          # Вырезаем неиспользуемый Vulkan-драйвер, если нет прямых Mach-O ссылок
           if os.path.isfile(metal_dylib):
               for candidate in ("librexgpu-xenos-vulkan.dylib", "libMoltenVK.dylib"):
                   cand_path = os.path.join(fw_dir, candidate)
@@ -1572,7 +1463,12 @@ jobs:
                   else:
                       print(f"[KEEP] Keeping {candidate} — linked by: {', '.join(referrers)}")
 
-          dylibs = sorted(glob.glob(os.path.join(fw_dir, "*.dylib")))
+          # Удаляем случайные симлинки из Frameworks (напр. libSDL3.dylib -> libSDL3.0.dylib) — iOS подпись и install_name_tool их не любят
+          for _p in list(glob.glob(os.path.join(fw_dir, "*.dylib"))):
+              if os.path.islink(_p):
+                  os.unlink(_p)
+                  print(f"[CLEAN] Removed symlink from Frameworks: {os.path.basename(_p)}")
+          dylibs = sorted(p for p in glob.glob(os.path.join(fw_dir, "*.dylib")) if not os.path.islink(p))
 
           rpaths = get_rpaths(app_bin)
           if "@loader_path/Frameworks" not in rpaths:
@@ -1627,11 +1523,11 @@ jobs:
 
           (
             cd dist
-            zip -r -y -q "Wolverine-iOS-A19-MAX-${{ github.event.inputs.fps_mode }}-unsigned.ipa" Payload
+            zip -r -y -q "Wolverine-iOS-A19-FastGPU-${{ github.event.inputs.fps_mode }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 
-      - name: Upload standalone A19 Max optimized Wolverine IPA
+      - name: Upload standalone A19 FastGPU optimized Wolverine IPA
         uses: actions/upload-artifact@v4
         with:
           name: wolverine-ios-standalone-ipa
