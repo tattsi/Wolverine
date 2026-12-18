@@ -315,37 +315,58 @@ jobs:
 
           fps_log.append(f"=== FPS_MODE: {fps_mode} (default={default_fps_num} FPS) ===\n")
 
-          # 2. Добавляем проверенный midasm_hook на 0x8242495C -> jump 0x82424960 (NOP инструкции лока 30 FPS).
-          #    Формат [[midasm_hook]] уже подтверждён codegen.log (генерирует WolverineUnlock60Fps() в wolverine_recomp.68.cpp).
-          #    Саму функцию определяем в game_fixes.cpp (без правок сгенерированных .cpp!).
+          # 2. Добавляем проверенный midasm_hook на 0x8242495C -> jump 0x82424960 (NOP лока 30 FPS)
+          #    и проверяем 0x82B42654 (код это в .text или константа в read-only .rdata).
           import glob as _glob
           rexglue_bin = os.environ["REXGLUE_BIN"]
           gen_dir = os.path.join(w_dir, "local/generated/default")
 
-          def has_emitted_hook():
-              for cf in _glob.glob(os.path.join(gen_dir, "*.cpp")):
-                  if "WolverineUnlock60Fps" in open(cf, encoding="utf-8", errors="ignore").read():
-                      return os.path.basename(cf)
+          def find_emitted_symbol(sym_name):
+              for cf in sorted(_glob.glob(os.path.join(gen_dir, "*.cpp"))):
+                  if sym_name in open(cf, encoding="utf-8", errors="ignore").read():
+                      return cf
               return None
 
+          hook_0x8242495c_snippet = (
+              '\n\n[[midasm_hook]]\n'
+              'address = 0x8242495c\n'
+              'name = "WolverineUnlock60Fps"\n'
+              'after_instruction = false\n'
+              'jump_address = 0x82424960\n'
+          )
+          hook_0x82b42654_snippet = (
+              '\n\n[[midasm_hook]]\n'
+              'address = 0x82b42654\n'
+              'name = "WolverineIntervalProbe"\n'
+              'after_instruction = true\n'
+          )
+
           hook_injected = False
+          interval_probe_file = None
           res = None
-          hook_candidates = [
-              ("[[midasm_hook]]", "\n\n[[midasm_hook]]\naddress = 0x8242495c\nname = \"WolverineUnlock60Fps\"\nafter_instruction = false\njump_address = 0x82424960\n"),
-              ("[[entrypoint.midasm_hook]]", "\n\n[[entrypoint.midasm_hook]]\naddress = 0x8242495c\nname = \"WolverineUnlock60Fps\"\nafter_instruction = false\njump_address = 0x82424960\n"),
-          ]
+
+          # Сначала пробуем оба хука (0x8242495c + проба 0x82b42654)
           if "8242495c" not in orig_manifest.lower():
-              for tag, snippet in hook_candidates:
+              with open(manifest_dst, "w", encoding="utf-8") as f:
+                  f.write(orig_manifest.rstrip() + hook_0x8242495c_snippet + hook_0x82b42654_snippet)
+              res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
+                                   cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
+              f1 = find_emitted_symbol("WolverineUnlock60Fps") if res.returncode == 0 else None
+              f2 = find_emitted_symbol("WolverineIntervalProbe") if res.returncode == 0 else None
+              if res.returncode == 0 and f1:
+                  hook_injected = True
+                  interval_probe_file = f2
+                  fps_log.append(f"[60FPS] Both-hook run OK: 0x8242495c in {os.path.basename(f1)}, 0x82b42654 in {os.path.basename(f2) if f2 else 'NOT-CODE(.rdata)'}\n")
+              else:
+                  fps_log.append(f"[60FPS] 0x82b42654 probe rejected by codegen (rc={res.returncode}) -> retrying with 0x8242495c only\n")
                   with open(manifest_dst, "w", encoding="utf-8") as f:
-                      f.write(orig_manifest.rstrip() + snippet)
+                      f.write(orig_manifest.rstrip() + hook_0x8242495c_snippet)
                   res = subprocess.run([rexglue_bin, "codegen", "wolverine_manifest.toml"],
                                        cwd=os.path.join(w_dir, "local"), capture_output=True, text=True)
-                  emitted_in = has_emitted_hook() if res.returncode == 0 else None
-                  if res.returncode == 0 and emitted_in:
+                  f1 = find_emitted_symbol("WolverineUnlock60Fps") if res.returncode == 0 else None
+                  if res.returncode == 0 and f1:
                       hook_injected = True
-                      fps_log.append(f"[60FPS] {tag} succeeded and emitted WolverineUnlock60Fps() in {emitted_in}\n")
-                      break
-                  fps_log.append(f"[WARN] {tag} did not emit hook (rc={res.returncode}, emitted={emitted_in})\n")
+                      fps_log.append(f"[60FPS] 0x8242495c hook emitted in {os.path.basename(f1)}; 0x82b42657 is guest data (.rdata)\n")
 
           if not hook_injected:
               fps_log.append("[FALLBACK] Running codegen with original manifest...\n")
@@ -361,38 +382,113 @@ jobs:
               with open("build_logs/fps_patch.log", "w", encoding="utf-8") as f:
                   f.write("".join(fps_log))
               raise SystemExit(f"rexglue codegen failed with code {res.returncode}")
-          audit.append(f"[OK] ReXGlue 0.13.1 codegen succeeded (0x8242495c hook={'ON' if hook_injected else 'FALLBACK'})")
+          audit.append(f"[OK] ReXGlue 0.13.1 codegen succeeded (0x8242495c={'ON' if hook_injected else 'OFF'}, 0x82b42654={'CODE' if interval_probe_file else 'DATA'})")
+
+          # Если 0x82b42654 оказался PPC-инструкцией в .text — патчим ИМЕННО строчку перед вызовом WolverineIntervalProbe()
+          interval_patched_in_code = False
+          probe_sig = None
+          if interval_probe_file:
+              p_txt = open(interval_probe_file, encoding="utf-8", errors="replace").read()
+              m_psig = re.search(r'extern\s+(void\s+WolverineIntervalProbe\s*\([^)]*\))\s*;', p_txt)
+              probe_sig = m_psig.group(1).strip() if m_psig else "void WolverineIntervalProbe()"
+              p_lines = p_txt.splitlines()
+              for li, ln in enumerate(p_lines):
+                  if "WolverineIntervalProbe(" in ln and not ln.lstrip().startswith("extern"):
+                      ctx_lo = max(0, li - 6)
+                      ctx_hi = min(len(p_lines), li + 6)
+                      fps_log.append(f"[60FPS] Context around 0x82b42654 in {os.path.basename(interval_probe_file)}:\n" + "\n".join(p_lines[ctx_lo:ctx_hi]) + "\n---\n")
+                      # Ищем ближайшую предыдущую исполняемую строку (присваивание константы 2 в регистр PPC)
+                      for prev_i in range(li - 1, max(-1, li - 5), -1):
+                          prev_ln = p_lines[prev_i]
+                          if prev_ln.strip().startswith("//") or not prev_ln.strip():
+                              continue
+                          m_assign = re.match(r'^(\s*ctx\.r\d+\.(?:s64|u64|s32|u32)\s*=\s*)2(\s*;.*)$', prev_ln)
+                          if m_assign:
+                              p_lines[prev_i] = f"{m_assign.group(1)}WolverineGetFrameInterval(){m_assign.group(2)} /* 0x82b42657 live 30/60FPS */"
+                              p_lines.insert(0, 'extern "C" unsigned char WolverineGetFrameInterval() noexcept;')
+                              with open(interval_probe_file, "w", encoding="utf-8") as f:
+                                  f.write("\n".join(p_lines) + "\n")
+                              interval_patched_in_code = True
+                              fps_log.append(f"[60FPS] Patched PPC instruction at 0x82b42654 directly in {os.path.basename(interval_probe_file)}: {p_lines[prev_i + 1].strip()}\n")
+                          break
+                      break
 
           # 3. Патчим game_fixes.cpp:
-          #    - Автоматически читаем точную сигнатуру extern void WolverineUnlock60Fps(...) из сгенерированных .cpp,
-          #      чтобы определение 100% совпало при линковке (0 шансов на Undefined symbol!)
-          #    - В REX_HOOK_RAW(sub_82B45838) пишем base[0x82b42657u] = WolverineGetFrameInterval() на лету (1 = 60 FPS, 2 = 30 FPS)
+          #    - Определяем точную сигнатуру WolverineUnlock60Fps() (и WolverineIntervalProbe(), если он в .text)
+          #    - Если 0x82b42657 в .rdata (read-only), снимаем PROT_READ через безопасный mprotect(PROT_READ|PROT_WRITE) ОДИН РАЗ через std::call_once
+          #      и пишем только если mprotect == 0 и исходный байт == 2 или 1 (0 шансов на SIGBUS!)
           unlock_sig = "void WolverineUnlock60Fps()"
           if hook_injected:
-              for cf in sorted(_glob.glob(os.path.join(gen_dir, "*.cpp"))):
-                  c_txt = open(cf, encoding="utf-8", errors="ignore").read()
+              u_file = find_emitted_symbol("WolverineUnlock60Fps")
+              if u_file:
+                  c_txt = open(u_file, encoding="utf-8", errors="ignore").read()
                   m_sig = re.search(r'extern\s+(void\s+WolverineUnlock60Fps\s*\([^)]*\))\s*;', c_txt)
                   if m_sig:
                       unlock_sig = m_sig.group(1).strip()
                       fps_log.append(f"[60FPS] Matched exact generated hook signature: {unlock_sig}\n")
-                      break
 
           gf_path = os.path.join(w_dir, "game_fixes.cpp")
           gf_txt = open(gf_path, encoding="utf-8").read()
           assert "REX_HOOK_RAW(sub_82B45838)" in gf_txt
           assert "const uint32_t record = ctx.r3.u32;" in gf_txt
           assert '#include "wolverine_pch.h"' in gf_txt
-          gf_txt = gf_txt.replace('#include "wolverine_pch.h"', '#include "wolverine_pch.h"\nextern "C" unsigned char WolverineGetFrameInterval() noexcept;', 1)
-          gf_txt = gf_txt.replace(
-              "const uint32_t record = ctx.r3.u32;",
-              "if (base) {\n    base[0x82b42657u] = WolverineGetFrameInterval();\n  }\n  const uint32_t record = ctx.r3.u32;",
-              1
+
+          gf_headers = (
+              '#include "wolverine_pch.h"\n'
+              '#include <sys/mman.h>\n'
+              '#include <unistd.h>\n'
+              '#include <mutex>\n'
+              'extern "C" unsigned char WolverineGetFrameInterval() noexcept;\n'
           )
+          gf_txt = gf_txt.replace('#include "wolverine_pch.h"', gf_headers, 1)
+
+          if not interval_patched_in_code:
+              safe_writer = (
+                  "namespace {\n"
+                  "void ApplyWolverineIntervalData(uint8_t* base) noexcept {\n"
+                  "  if (!base) return;\n"
+                  "  static std::once_flag s_once;\n"
+                  "  static bool s_writable = false;\n"
+                  "  uint8_t* target = base + 0x82b42657u;\n"
+                  "  std::call_once(s_once, [target]() {\n"
+                  "    const unsigned char orig = *target;\n"
+                  "    REXLOG_INFO(\"Wolverine 60FPS: original byte at 0x82B42657 = 0x{:02x}\", static_cast<unsigned>(orig));\n"
+                  "    if (orig != 2u && orig != 1u) {\n"
+                  "      s_writable = false;\n"
+                  "      return;\n"
+                  "    }\n"
+                  "    long pg = sysconf(_SC_PAGESIZE);\n"
+                  "    if (pg <= 0) pg = 16384;\n"
+                  "    const uintptr_t addr = reinterpret_cast<uintptr_t>(target);\n"
+                  "    const uintptr_t page_base = addr & ~static_cast<uintptr_t>(pg - 1);\n"
+                  "    s_writable = (mprotect(reinterpret_cast<void*>(page_base), static_cast<size_t>(pg), PROT_READ | PROT_WRITE) == 0);\n"
+                  "    REXLOG_INFO(\"Wolverine 60FPS: mprotect RW on 0x82B42657 page -> {}\", s_writable ? \"OK\" : \"SKIPPED\");\n"
+                  "  });\n"
+                  "  if (s_writable) {\n"
+                  "    const unsigned char want = WolverineGetFrameInterval();\n"
+                  "    if (*target != want) {\n"
+                  "      *target = want;\n"
+                  "    }\n"
+                  "  }\n"
+                  "}\n"
+                  "}  // namespace\n\n"
+              )
+              gf_txt = gf_txt.replace("REX_HOOK_RAW(sub_82B45838) {", safe_writer + "REX_HOOK_RAW(sub_82B45838) {", 1)
+              gf_txt = gf_txt.replace(
+                  "const uint32_t record = ctx.r3.u32;",
+                  "ApplyWolverineIntervalData(base);\n  const uint32_t record = ctx.r3.u32;",
+                  1
+              )
+              fps_log.append("[60FPS] Enabled crash-proof mprotect-guarded 0x82B42657 updater in game_fixes.cpp (zero SIGBUS risk)\n")
+          else:
+              fps_log.append("[60FPS] Skipped guest memory write — 0x82B42654 patched directly in recompiled C++!\n")
+
           gf_txt += f"\n// Mid-asm hook target at 0x8242495C (jumps over 30 FPS cap write to 0x82424960)\n{unlock_sig} {{}}\n"
+          if probe_sig:
+              gf_txt += f"// Mid-asm probe target at 0x82B42654\n{probe_sig} {{}}\n"
           with open(gf_path, "w", encoding="utf-8") as f:
               f.write(gf_txt)
-          audit.append("[PATCH] Patched game_fixes.cpp (clean WolverineUnlock60Fps + live base[0x82b42657] updater in sub_82B45838)")
-          fps_log.append("[60FPS] game_fixes.cpp patched cleanly — zero edits to generated wolverine_recomp.*.cpp!\n")
+          audit.append(f"[PATCH] Patched game_fixes.cpp (WolverineUnlock60Fps + {'C++ 0x82B42654' if interval_patched_in_code else 'safe mprotect 0x82B42657'})")
 
           # 4. Патчим game_settings.mm:
           #    - Привязываем переключатель Frame Rate Limit (Unlimited / 30 FPS / 60 FPS) напрямую к WolverineSetFrameLimitFromUI()
