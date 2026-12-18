@@ -596,6 +596,29 @@ jobs:
               f.write(md_sh_new)
           audit.append("[PATCH] Patched xenith/metal-driver/build-ios.sh")
 
+          # Патчим xenith/metal-driver/recompile.py (до расчёта хэша кэша!), чтобы он НЕ накатывал повторно патчи,
+          # которые уже применены к deps/XeniOS через git apply (устраняет 1 out of 3 hunks failed + случайный Reverse -R!)
+          rc_py_path = os.path.join(x_dir, "metal-driver/recompile.py")
+          if os.path.isfile(rc_py_path):
+              rc_txt = open(rc_py_path, encoding="utf-8").read()
+              pat_rc = re.compile(
+                  r'^([ \t]*)subprocess\.run\(\["patch",\s*"-s",\s*"-o",\s*copy,\s*os\.path\.join\(home,\s*name\),\s*patch\],\s*check=True\)',
+                  flags=re.M
+              )
+              rc_new, n_rc = pat_rc.subn(
+                  r'\1if os.path.basename(patch) in os.environ.get("WOLV_APPLIED_PATCHES", "").split(":"):\n'
+                  r'\1    __import__("shutil").copy2(os.path.join(home, name), copy)\n'
+                  r'\1else:\n'
+                  r'\1    subprocess.run(["patch", "-s", "-o", copy, os.path.join(home, name), patch], check=True)',
+                  rc_txt,
+                  count=1
+              )
+              assert n_rc == 1, f"Failed to patch recompile.py (n_rc={n_rc})"
+              compile(rc_new, rc_py_path, "exec")
+              with open(rc_py_path, "w", encoding="utf-8") as f:
+                  f.write(rc_new)
+              audit.append("[PATCH] Patched xenith/metal-driver/recompile.py (skip double-applying pre-applied XeniOS patches)")
+
           # 7. Патчим wolverine_ios/ios-app/CMakeLists.txt под LiveContainer + QuartzCore/Metal
           w_cm_path = os.path.join(w_dir, "ios-app/CMakeLists.txt")
           w_cm = open(w_cm_path, encoding="utf-8").read()
@@ -906,7 +929,7 @@ jobs:
             workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
             workspace/x-men-origins-wolverine/local/rexglue-source/include
             workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v5-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v6-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ steps.cache-rexglue-wolverine.outputs.cache-hit != 'true' }}
@@ -1133,10 +1156,12 @@ jobs:
           with open("build_logs/host_alloc_patch.log", "a", encoding="utf-8") as f:
               f.write("".join(log_lines) + f"\nTotal disabled overrides: {total_removed}\n")
 
-          # 3. Безопасный патч VdQueryVideoMode / XGetVideoMode для живого снижения разрешения через WOLV_RES_WIDTH/HEIGHT/HIDEF
+          # 3. Живое управление разрешением рендера через FillXVideoMode в VdQueryVideoMode и XGetVideoMode!
+          #    Используем C++20/23 `if constexpr (requires { ... })`, чтобы безопасно работать с любыми обёртками (be_u32/uint32_t).
           vid_audit = ["\n=== ReXGlue Video Mode Resolution Patch Audit ===\n"]
           vid_helper = (
-              "\n#include <cstdlib>\n"
+              "\n#include <cstdint>\n"
+              "#include <cstdlib>\n"
               "namespace {\n"
               "[[maybe_unused]] inline uint32_t WolvOverrideVideoDim(const char* key, uint32_t def_val) noexcept {\n"
               "  const char* s = std::getenv(key);\n"
@@ -1152,6 +1177,23 @@ jobs:
               "  if (WolvOverrideVideoDim(\"WOLV_RES_HEIGHT\", 720u) <= 480u) return 0u;\n"
               "  return def_val;\n"
               "}\n"
+              "template <typename TMode>\n"
+              "[[maybe_unused]] inline void ApplyWolvVideoModeOverride(TMode& vm) noexcept {\n"
+              "  const uint32_t cur_w = static_cast<uint32_t>(vm.display_width);\n"
+              "  const uint32_t cur_h = static_cast<uint32_t>(vm.display_height);\n"
+              "  vm.display_width = WolvOverrideVideoDim(\"WOLV_RES_WIDTH\", cur_w);\n"
+              "  vm.display_height = WolvOverrideVideoDim(\"WOLV_RES_HEIGHT\", cur_h);\n"
+              "  if constexpr (requires { vm.is_hi_def = 0u; }) {\n"
+              "    vm.is_hi_def = WolvOverrideVideoHiDef(static_cast<uint32_t>(vm.is_hi_def));\n"
+              "  } else if constexpr (requires { vm.hi_def = 0u; }) {\n"
+              "    vm.hi_def = WolvOverrideVideoHiDef(static_cast<uint32_t>(vm.hi_def));\n"
+              "  }\n"
+              "  if constexpr (requires { vm.is_widescreen = 1u; }) {\n"
+              "    vm.is_widescreen = 1u;\n"
+              "  } else if constexpr (requires { vm.widescreen = 1u; }) {\n"
+              "    vm.widescreen = 1u;\n"
+              "  }\n"
+              "}\n"
               "}  // namespace\n"
           )
 
@@ -1160,38 +1202,15 @@ jobs:
               if not os.path.isfile(vp):
                   continue
               vtxt = open(vp, encoding="utf-8", errors="replace").read()
-              vid_audit.append(f"--- {rel_vp} ({len(vtxt)} bytes) ---\n")
-              for ln in vtxt.splitlines():
-                  if any(k in ln.lower() for k in ("1280", "720", "display_width", "display_height", "is_hi_def", "hidef", "videomode")):
-                      vid_audit.append("  " + ln.strip()[:140] + "\n")
-              if "WolvOverrideVideoDim" in vtxt:
+              if "ApplyWolvVideoModeOverride" in vtxt:
                   continue
-              vnew = vtxt
-              c_w = c_h = c_hd = 0
-              # Патчим ТОЛЬКО точные присваивания 1280 / 720 в поля ширины/высоты видеорежима
-              vnew, c_w = re.subn(
-                  r'(\b(?:display_width|dwDisplayWidth|width)\s*=\s*)1280([uU]?\s*;)',
-                  r'\1WolvOverrideVideoDim("WOLV_RES_WIDTH", 1280u)\2',
-                  vnew
+              # Перехватываем ровно вызов FillXVideoMode(..., *video_mode); в VdQueryVideoMode и XGetVideoMode_entry
+              pat_fill = re.compile(
+                  r'^([ \t]*(?:kernel::)?FillXVideoMode\([^;]+,\s*\*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*;)',
+                  flags=re.M
               )
-              vnew, c_h = re.subn(
-                  r'(\b(?:display_height|dwDisplayHeight|height)\s*=\s*)720([uU]?\s*;)',
-                  r'\1WolvOverrideVideoDim("WOLV_RES_HEIGHT", 720u)\2',
-                  vnew
-              )
-              vnew, c_hd = re.subn(
-                  r'(\b(?:is_hi_def|fIsHiDef)\s*=\s*)(?:1[uU]?|true)(\s*;)',
-                  r'\1WolvOverrideVideoHiDef(1u)\2',
-                  vnew
-              )
-              # Гарантируем 16:9 widescreen даже на 640x480 SD (без чёрных полос по бокам)
-              vnew, _c_ws = re.subn(
-                  r'(\b(?:is_widescreen|fIsWideScreen)\s*=\s*)(?:0[uU]?|false)(\s*;)',
-                  r'\g<1>1u\g<2>',
-                  vnew
-              )
-              if c_w + c_h + c_hd > 0:
-                  # Вставляем helper сразу после последнего #include в начале файла
+              vnew, c_fill = pat_fill.subn(r'\1\n  ApplyWolvVideoModeOverride(*\2);', vtxt)
+              if c_fill > 0:
                   inc_matches = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', vnew, flags=re.M))
                   if inc_matches:
                       pos_ins = inc_matches[-1].end()
@@ -1200,11 +1219,11 @@ jobs:
                       vnew = vid_helper + vnew
                   with open(vp, "w", encoding="utf-8") as f:
                       f.write(vnew)
-                  msg = f"[PATCH-RES] Patched {rel_vp} (width={c_w}, height={c_h}, hidef={c_hd})"
+                  msg = f"[PATCH-RES] Hooked ApplyWolvVideoModeOverride() after FillXVideoMode in {rel_vp} ({c_fill} site(s))"
                   print(msg)
                   vid_audit.append(msg + "\n")
               else:
-                  vid_audit.append(f"[INFO-RES] No direct 1280/720 literal assignments in {rel_vp}\n")
+                  vid_audit.append(f"[WARN-RES] FillXVideoMode pattern not found in {rel_vp}\n")
 
           with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
               f.write("".join(vid_audit))
@@ -1260,14 +1279,14 @@ jobs:
             workspace/x-men-origins-wolverine/local/rexglue-source/out/ios-arm64
             workspace/x-men-origins-wolverine/local/rexglue-source/include
             workspace/x-men-origins-wolverine/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v5-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
+          key: rexglue-0131-wolverine-a19-${{ env.A19_CPU }}-lc-v6-${{ hashFiles('workspace/x-men-origins-wolverine/runtime-patches/*.patch') }}
 
-      - name: Restore cached A19 FastGPU XeniOS Metal driver (v10-a19-ultra-lc)
+      - name: Restore cached A19 FastGPU XeniOS Metal driver (v11-a19-ultra-lc)
         id: cache-xenith-metal
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v10-a19-${{ env.A19_CPU }}-ultra-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v11-a19-${{ env.A19_CPU }}-ultra-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         id: check-xenith-metal
@@ -1322,10 +1341,18 @@ jobs:
             git -C deps/XeniOS checkout 0761cac
           fi
 
+          WOLV_APPLIED_PATCHES=""
           for patch in workspace/xenith/metal-driver/patches/*.patch; do
-            echo "Applying Metal patch $(basename "$patch")..."
-            git -C deps/XeniOS apply "$PWD/$patch" || echo "::warning::Patch $(basename "$patch") already applied or skipped"
+            bn=$(basename "$patch")
+            echo "Applying Metal patch $bn..."
+            if git -C deps/XeniOS apply "$PWD/$patch"; then
+              WOLV_APPLIED_PATCHES="${WOLV_APPLIED_PATCHES:+$WOLV_APPLIED_PATCHES:}$bn"
+            else
+              echo "::warning::Patch $bn already applied or skipped"
+            fi
           done
+          echo "Pre-applied Metal patches: $WOLV_APPLIED_PATCHES"
+          export WOLV_APPLIED_PATCHES
 
           # Применяем 10 РЕАЛЬНЫХ подтверждённых по xenios_cvars.txt GPU/ALU/BW/QoS оптимизаций для Apple A18/A19
           python3 - << 'PYEOF'
@@ -1615,7 +1642,7 @@ jobs:
           ui_shader_dir = "deps/XeniOS/src/xenia/ui/shaders"
           if os.path.isdir(ui_shader_dir):
               for fn in sorted(os.listdir(ui_shader_dir)):
-                  if "guest_output_bilinear" in fn and fn.endswith((".hlsl", ".slang")):
+                  if "guest_output_bilinear" in fn and fn.endswith((".hlsl", ".slang", ".xesli")):
                       sfp = os.path.join(ui_shader_dir, fn)
                       stxt = open(sfp, encoding="utf-8", errors="replace").read()
                       opt_lines.append(f"\n=== ORIGINAL {fn} ===\n{stxt}\n")
@@ -1774,6 +1801,7 @@ jobs:
                           shutil.copy2(built, dst)
           PYEOF
 
+          WOLV_APPLIED_PATCHES="$WOLV_APPLIED_PATCHES" \
           XENIOS_SOURCE="$PWD/deps/XeniOS" \
           XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
           REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
@@ -1800,7 +1828,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-v10-a19-${{ env.A19_CPU }}-ultra-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-v11-a19-${{ env.A19_CPU }}-ultra-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Build standalone A19 FastGPU WolverineiOS app (no Xenith launcher)
         run: |
